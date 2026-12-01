@@ -114,8 +114,14 @@ if [[ $employee_lifecycle == 1 ]]; then
   git -C "$repo" merge-base --is-ancestor ca2853d52114bb16a852d9e1572e756b0001522b "$commit" &&
     git -C "$repo" diff --quiet ca2853d52114bb16a852d9e1572e756b0001522b "$commit" -- . \
       ':(exclude)deploy/native/employee-stock.ts' ':(exclude)deploy/native/ops.ts' \
-      ':(exclude)deploy/owner-release/deploy.sh' ':(exclude)server/owner-portal.test.ts' ||
+      ':(exclude)deploy/owner-release/deploy.sh' ':(exclude)server/owner-portal.test.ts' \
+      ':(exclude)package-lock.json' ||
     fail '候选提交与已验收员工版本存在范围外差异。'
+  # Admit only the reviewed lockfile fixing cross-spawn for this release.
+  lock_digest=$(git -C "$repo" show "$commit:package-lock.json" | sha256sum) ||
+    fail '无法读取候选依赖锁定文件。'
+  [[ ${lock_digest%% *} == c35e467a2210d5b97988fe649f4e464dcfdee82fbad39a73219ba7e56cd98891 ]] ||
+    fail '候选依赖锁定文件与审计修复版本不符。'
 elif [[ $v21_purchases == 1 ]]; then
   [[ $commit == ec8583960b643cc635497b94ce2fa16bcaab9e30 &&
     ( $previous == d30b08ac143f15d88a35909ddb0111caf79e43bb ||
@@ -363,8 +369,12 @@ phase=baseline
 health "${active##*/}" || fail '当前正式站健康检查未通过。'
 git -C "$repo" merge-base --is-ancestor "$previous" "$commit" ||
   fail '发布版本并非当前正式基线的后继。'
-git -C "$repo" diff --quiet "$previous" "$commit" -- server/migrations package-lock.json ||
-  fail '基础迁移或依赖锁定文件已变化。'
+git -C "$repo" diff --quiet "$previous" "$commit" -- server/migrations ||
+  fail '基础迁移文件已变化。'
+if [[ $employee_lifecycle == 0 ]]; then
+  git -C "$repo" diff --quiet "$previous" "$commit" -- package-lock.json ||
+    fail '依赖锁定文件已变化。'
+fi
 if [[ $employee_lifecycle == 1 ]]; then
   git -C "$repo" diff --quiet "$previous" "$commit" -- server/proposed miniprogram ||
     fail '员工发布包含数据库迁移文件或小程序源码变更。'
