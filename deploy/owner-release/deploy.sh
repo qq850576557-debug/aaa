@@ -18,6 +18,7 @@ mini_monthly=0
 v21=0
 v21_shine=0
 v21_purchases=0
+employee_lifecycle=0
 expected_args=2
 v21_pc=0
 v21_pc_label=0
@@ -69,6 +70,18 @@ case $mode in
     previous=${3:-}
     mode=${mode%-v21-shinewonder}
     ;;
+  --deploy-employee-lifecycle|--rollback-employee-lifecycle)
+    v21=1
+    v21_pc=1
+    v21_pc_label=1
+    v21_purchases=1
+    employee_lifecycle=1
+    owner_018=1
+    expected_args=3
+    previous=ec8583960b643cc635497b94ce2fa16bcaab9e30
+    report_directory=${3:-}
+    mode=${mode%-employee-lifecycle}
+    ;;
   --deploy-v21-purchases|--rollback-v21-purchases)
     v21=1
     v21_pc=1
@@ -82,6 +95,8 @@ case $mode in
 esac
 phase=host
 promoted=0
+employee_paused=0
+employee_backup_done=0
 job=
 sql_source=
 owner_enabled=0
@@ -92,7 +107,16 @@ fail() { printf 'FAIL %s — %s\n' "$phase" "$*" >&2; exit 1; }
 [[ $# == "$expected_args" && ( $mode == --deploy || $mode == --rollback ) && $commit =~ ^[a-f0-9]{40}$ &&
     $commit != "$previous" ]] || fail '请使用已审核的发布入口和完整提交。'
 [[ $EUID == 0 ]] || fail '请在 Workbench 的 root 终端执行。'
-if [[ $v21_purchases == 1 ]]; then
+if [[ $employee_lifecycle == 1 ]]; then
+  [[ $report_directory =~ ^/root/chunmo-employee-lifecycle[.][A-Za-z0-9]+$ &&
+     -d $report_directory && ! -L $report_directory &&
+     $(stat -c '%u:%a' "$report_directory") == 0:700 ]] || fail '预检报告目录不安全。'
+  git -C "$repo" merge-base --is-ancestor ca2853d52114bb16a852d9e1572e756b0001522b "$commit" &&
+    git -C "$repo" diff --quiet ca2853d52114bb16a852d9e1572e756b0001522b "$commit" -- . \
+      ':(exclude)deploy/native/employee-stock.ts' ':(exclude)deploy/native/ops.ts' \
+      ':(exclude)deploy/owner-release/deploy.sh' ':(exclude)server/owner-portal.test.ts' ||
+    fail '候选提交与已验收员工版本存在范围外差异。'
+elif [[ $v21_purchases == 1 ]]; then
   [[ $commit == ec8583960b643cc635497b94ce2fa16bcaab9e30 &&
     ( $previous == d30b08ac143f15d88a35909ddb0111caf79e43bb ||
       $previous == b50c1b676ae8605f1e196521f690cc0788030f57 ||
@@ -274,11 +298,24 @@ select_release() {
   fi
 }
 
+employee_ops() {
+  (cd "$new" && "$NODE_BIN" dist-deploy/ops.mjs "$1" "$conf" "${2:-}")
+}
+
 restore_app() {
+  if [[ $employee_lifecycle == 1 ]]; then
+    employee_paused=1
+    systemctl stop chunmo-staging-api || return 1
+    local undo=
+    if [[ $mode == --rollback ]]; then undo=${CHUNMO_EMPLOYEE_UNDO_STAMP:-}; fi
+    employee_ops employee-stock-rollback "$undo" || return 1
+  fi
   if [[ $v21 == 1 && $v21_pc == 0 ]]; then runtime_v21 --restore || return 1; fi
   select_release "$old" || return 1
   if [[ $v21_pc == 1 ]]; then systemctl reset-failed chunmo-staging-api || return 1; fi
-  systemctl restart chunmo-staging-api && wait_health "$previous"
+  systemctl restart chunmo-staging-api || return 1
+  employee_paused=0
+  wait_health "$previous"
 }
 
 finish() {
@@ -293,6 +330,9 @@ finish() {
         printf 'FAIL 自动回退后的健康检查失败，请保留现场并检查 API 服务。\n' >&2
       fi
     fi
+  fi
+  if [[ $employee_paused == 1 ]]; then
+    systemctl start chunmo-staging-api || printf 'FAIL 请检查当前发布目录及 API 服务。\n' >&2
   fi
   if [[ -n $job && $job == /var/lib/chunmo-build/jobs/owner.* ]]; then rm -rf -- "$job"; fi
   if [[ -n $sql_source && $sql_source == /tmp/chunmo-v21-sql.* ]]; then rm -rf -- "$sql_source"; fi
@@ -325,7 +365,10 @@ git -C "$repo" merge-base --is-ancestor "$previous" "$commit" ||
   fail '发布版本并非当前正式基线的后继。'
 git -C "$repo" diff --quiet "$previous" "$commit" -- server/migrations package-lock.json ||
   fail '基础迁移或依赖锁定文件已变化。'
-if [[ $v21_purchases == 1 ]]; then
+if [[ $employee_lifecycle == 1 ]]; then
+  git -C "$repo" diff --quiet "$previous" "$commit" -- server/proposed miniprogram ||
+    fail '员工发布包含数据库迁移文件或小程序源码变更。'
+elif [[ $v21_purchases == 1 ]]; then
   git -C "$repo" diff --quiet "$previous" "$commit" -- server/proposed \
     ':(exclude)server/proposed/022_owner_purchase_status.sql' \
     ':(exclude)server/proposed/023_owner_purchase_transitions.sql' ||
@@ -454,7 +497,7 @@ backup_and_rehearse_018() {
   [[ $archive == "$backups/"* && ${archive#"$backups/"} =~ ^backup-[a-f0-9]{32}-[0-9TZ-]+-[a-f0-9]{8}\.cmbackup$ &&
      -f $archive && ! -L $archive && -f $archive.json && ! -e $archive.restore-verified.json ]] ||
     fail '无法确认刚生成的正式库加密归档。'
-  printf '最新迁移前归档 %s\n' "$archive"
+  printf '最新发布前归档 %s\n' "$archive"
   (cd "$old" && "$NODE_BIN" dist-deploy/ops.mjs restore-check "$conf" "$archive" "$PG_RESTORE_BIN")
   python3 -I -B - "$archive.restore-verified.json" <<'PY'
 import json, re, sys
@@ -466,6 +509,55 @@ PY
   printf 'PASS 最新加密备份已在新建隔离库恢复。\n'
 }
 
+employee_backup() {
+  if [[ $employee_backup_done == 0 ]]; then
+    phase=employee-backup-and-restore
+    backup_and_rehearse_018
+    employee_backup_done=1
+  fi
+}
+
+employee_stock_postcheck() {
+  local pending stamp consent links="$report_directory/confirmed-deleted-links.json"
+  phase=employee-stock-postcheck
+  employee_ops employee-stock-preview > "$report_directory/employee-stock-live.json"
+  cat "$report_directory/employee-stock-live.json"
+  if [[ -e $links ]]; then
+    [[ -f $links && ! -L $links && $(stat -c '%u:%a' "$links") == 0:600 ]] ||
+      fail '历史人员确认文件须由 root 持有并设为 600。'
+    cat "$links"
+    printf '确认以上历史已删除账号与档案的编号核对结果，请输入 LINK-EMPLOYEE-IDS，直接回车则跳过：' >/dev/tty
+    if IFS= read -r consent </dev/tty && [[ $consent == LINK-EMPLOYEE-IDS ]]; then
+      employee_backup
+      phase=employee-stock-linking
+      employee_ops employee-stock-link "$links"
+      mv -- "$links" "$report_directory/confirmed-deleted-links.applied-$(date +%s).json"
+      employee_ops employee-stock-preview > "$report_directory/employee-stock-live.json"
+    fi
+  fi
+  printf '如需补核对，使用同一报告目录重新运行：\nbash %q --deploy-employee-lifecycle %q %q\n' \
+    "$launch_dir/deploy.sh" "$commit" "$report_directory"
+  read -r pending stamp < <(python3 -I -B - "$report_directory/employee-stock-live.json" <<'PY'
+import json, sys
+with open(sys.argv[1]) as stream:
+    data = json.load(stream)
+print(data['cleanupAccounts'], data['cleanupStamp'])
+PY
+)
+  if (( pending > 0 )); then
+    printf '确认仅清理上述已离职或已删除账号的后续排班与每日必做，请输入 CLEAN-EMPLOYEE-STUDIO，直接回车则保留：' >/dev/tty
+    if IFS= read -r consent </dev/tty && [[ $consent == CLEAN-EMPLOYEE-STUDIO ]]; then
+      employee_backup
+      phase=employee-stock-cleanup
+      employee_ops employee-stock-clean "$stamp" > "$report_directory/employee-stock-cleaned.json"
+      cat "$report_directory/employee-stock-cleaned.json"
+      printf '如需撤回该批并回退，执行\nCHUNMO_EMPLOYEE_UNDO_STAMP=%q bash %q --rollback-employee-lifecycle %q %q\n' \
+        "$stamp" "$launch_dir/deploy.sh" "$commit" "$report_directory"
+      employee_ops employee-stock-preview > "$report_directory/employee-stock-after-cleanup.json"
+    fi
+  fi
+}
+
 phase=database-preflight
 if [[ $owner_018 == 1 ]]; then
   if [[ $v21 == 1 ]]; then
@@ -475,6 +567,7 @@ if [[ $owner_018 == 1 ]]; then
     if [[ $v21_purchases == 1 ]]; then
       migration_check=$(python3 -I -B "$launch_dir/prepare-023.py" --check "$sql_source")
       check_023
+      [[ $employee_lifecycle == 0 || $db_state == ready ]] || fail '员工发布需要现场已完成 022/023。'
     elif [[ $v21_pc == 1 ]]; then
       migration_check=$(python3 -I -B "$launch_dir/prepare-021.py" --check "$sql_source")
       check_021
@@ -488,7 +581,7 @@ if [[ $owner_018 == 1 ]]; then
     check_018
     [[ $mini_monthly == 0 || $db_state == ready ]] || fail '正式库需要已部署的 018'
   fi
-  if [[ $v21_pc_label == 0 || ( $v21_purchases == 1 && $db_state == pending ) ]]; then
+  if [[ $employee_lifecycle == 1 || $v21_pc_label == 0 || ( $v21_purchases == 1 && $db_state == pending ) ]]; then
     pg_data=$(sql -Atc 'SHOW data_directory')
     db_bytes=$(sql -Atc 'SELECT pg_database_size(current_database())')
     python3 -I -B - "$backups" "$pg_data" "$db_bytes" <<'PY'
@@ -516,6 +609,7 @@ fi
 if [[ $active == "$new" ]]; then
   [[ $studio_duty == 1 || $db_state == ready ]] || fail '已运行候选版本，但迁移状态异常。'
   printf 'PASS 正式版本已部署并验收 %s\n' "$commit"
+  if [[ $employee_lifecycle == 1 ]]; then employee_stock_postcheck; fi
   exit 0
 fi
 
@@ -556,6 +650,26 @@ fi
 if [[ $v21_pc_label == 1 ]]; then label_asset >/dev/null || fail '候选网页文案核查失败。'; fi
 (cd "$new" && "$NODE_BIN" scripts/verify-release.mjs && "$NODE_BIN" scripts/verify-native.mjs --production &&
   "$NODE_BIN" dist-deploy/ops.mjs studio-db-ready "$conf")
+
+if [[ $employee_lifecycle == 1 ]]; then
+  phase=employee-stock-preview
+  employee_ops employee-stock-preview > "$report_directory/employee-stock-before.json"
+  cat "$report_directory/employee-stock-before.json"
+  printf '正式员工存量只读报告 %s\n' "$report_directory/employee-stock-before.json"
+  python3 -I -B - "$report_directory/employee-stock-before.json" <<'PY'
+import json, sys
+with open(sys.argv[1]) as stream:
+    data = json.load(stream)
+if any(w['invalidLinks'] or any(d['conflictingAccounts'] for d in w['duplicateLinks'])
+       for w in data['workspaces']):
+    raise SystemExit('FAIL 发现跨账号相冲突或无法解析的档案关联，请先人工核对。')
+PY
+  phase=employee-deploy-approval
+  printf '确认加密备份、恢复演练并更新正式网页和 API，请输入 DEPLOY-EMPLOYEE-LIFECYCLE：' >/dev/tty
+  IFS= read -r consent </dev/tty && [[ $consent == DEPLOY-EMPLOYEE-LIFECYCLE ]] ||
+    fail '正式发布尚未确认。'
+  employee_backup
+fi
 
 phase=database
 health "$previous" || fail '构建期间正式站状态发生变化。'
@@ -660,7 +774,11 @@ elif [[ $owner_018 == 1 ]]; then
   [[ $db_state == ready ]] || fail '上线后 018 核查失败。'
 fi
 phase=complete
-if [[ $v21_purchases == 1 ]]; then
+if [[ $employee_lifecycle == 1 ]]; then
+  promoted=0
+  printf 'PASS 正式网页和 API 已更新 %s，回退基线 %s。\n' "$commit" "$previous"
+  employee_stock_postcheck
+elif [[ $v21_purchases == 1 ]]; then
   printf 'PASS 正式网页和 API 已更新 %s，升级前版本 %s，业主服务保持开启。\n' "$commit" "$previous"
 elif [[ $v21_shine == 1 ]]; then
   printf 'PASS 正式站已更新炫云域名及水电图链接 %s，升级前版本 %s。\n' "$commit" "$previous"

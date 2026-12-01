@@ -9,6 +9,9 @@ import express from 'express';
 import test from 'node:test';
 import pg from 'pg';
 import sharp from 'sharp';
+import { applyEmployeeStock, checkEmployeeStockRollback, employeeStockPlan,
+  linkConfirmedEmployees, undoEmployeeStock } from '../deploy/native/employee-stock';
+import { transaction } from './db';
 import { createApp } from './app';
 import { config } from './config';
 import { pool, privatePool } from './db';
@@ -2569,6 +2572,84 @@ test('real PostgreSQL roles, employee CSRF, invitation, two households, revocati
     assert.deepEqual((await admin.query("SELECT action FROM audit_event WHERE workspace_id=$1 AND entity_id=$2 ORDER BY revision",
       [w, worker])).rows.map((r) => r.action), ['account.person-links', 'account.lifecycle.suspend', 'account.lifecycle.restore',
         'account.lifecycle.depart', 'account.delete']);
+
+    // Recreate raw pre-upgrade residue for an already deleted employee.
+    // This bypasses the new application projections only in this isolated fixture.
+    await admin.query('UPDATE studio_daily SET version=version+1,value=$2 WHERE workspace_id=$1',
+      [w, JSON.stringify(duty)]);
+    const rawStudio = async () => (await admin.query(
+      'SELECT version,value FROM studio_daily WHERE workspace_id=$1', [w])).rows[0];
+    const legacy = await rawStudio();
+    const report = await transaction(async (c) => {
+      await c.query('SET TRANSACTION READ ONLY');
+      return (await employeeStockPlan(c)).report;
+    });
+    assert.deepEqual(await rawStudio(), legacy);
+    const affected = report.workspaces.find((row) => row.workspace === w)!;
+    assert.deepEqual(affected.unlinkedProfiles.map((p) => p.id), ['external']);
+    assert.ok(affected.unlinkedAccounts.some((a) => a.id === peer));
+    assert.deepEqual(affected.residual.map(({ id, status, dates }) => ({ id, status, dates })), [
+      { id: worker, status: 'deleted', dates: [future] },
+    ]);
+    const error = new Error('rollback defect fixture');
+    {
+      const c = await admin.connect();
+      try {
+        await c.query('BEGIN');
+        await c.query(
+          `INSERT INTO audit_event(id,workspace_id,actor_id,action,entity_type,entity_id,after_value)
+           VALUES($1,$2,$3,'account.person-links','account',$4,'{"people":["designer"]}')`,
+          [randomUUID(), w, manager, peer]);
+        const conflict = (await employeeStockPlan(c)).report.workspaces.find((row) => row.workspace === w)!;
+        assert.deepEqual(conflict.duplicateLinks, [
+          { person: 'designer', accounts: [peer, worker], conflictingAccounts: true },
+        ]);
+        await assert.rejects(() => applyEmployeeStock(c, report.cleanupStamp), /不明确/);
+        await c.query('ROLLBACK');
+      } finally { c.release(); }
+    }
+    await assert.rejects(() => transaction((c) => applyEmployeeStock(c, '0'.repeat(64))), /预览已变化/);
+    assert.deepEqual(await transaction((c) => applyEmployeeStock(c, report.cleanupStamp)),
+      { cleaned: 1, rollbackStamp: report.cleanupStamp });
+    const clean = await rawStudio();
+    assert.deepEqual(clean.value.rotation.history, [completed]);
+    assert.deepEqual(clean.value.rotation.people, [peer]);
+    assert.equal(clean.value.rotation.currentDate, active);
+    assert.deepEqual(clean.value.exceptions, [{ date: expired, people: [worker] }, { date: future, people: [peer] }]);
+    assert.deepEqual(clean.value.rules[0].people, []);
+    assert.equal(clean.value.rules[0].needsAssignment, true);
+    assert.equal((await transaction((c) => employeeStockPlan(c))).report.cleanupAccounts, 0);
+    await assert.rejects(() => transaction((c) => checkEmployeeStockRollback(c)), /旧版无法读取/);
+    await assert.rejects(() => transaction(async (c) => {
+      await c.query("UPDATE studio_daily SET version=version+1 WHERE workspace_id=$1", [w]);
+      await undoEmployeeStock(c, report.cleanupStamp);
+      throw error;
+    }), /已有变更/);
+    assert.deepEqual(await rawStudio(), clean);
+    assert.deepEqual(await transaction(async (c) => {
+      const undone = await undoEmployeeStock(c, report.cleanupStamp);
+      await checkEmployeeStockRollback(c);
+      return undone;
+    }), { restored: 1 });
+    assert.deepEqual((await rawStudio()).value, legacy.value);
+    await assert.rejects(() => transaction((c) => linkConfirmedEmployees(c, [
+      { workspace: w, account: worker, person: 'designer' },
+    ])), /已关联/);
+    await assert.rejects(() => transaction((c) => linkConfirmedEmployees(c, [
+      { workspace: w, account: peer, person: 'external' },
+    ])), /已删除账号/);
+    // A confirmed historical mapping has no effect on login state or original schedules.
+    await transaction(async (c) => {
+      assert.deepEqual(await linkConfirmedEmployees(c, [
+        { workspace: w, account: worker, person: 'external' },
+      ]), { linked: 1 });
+      const result = (await employeeStockPlan(c)).report.workspaces.find((row) => row.workspace === w)!;
+      assert.deepEqual(result.accountsWithMultipleProfiles[0].profiles, ['designer', 'external']);
+      assert.deepEqual(result.unlinkedProfiles, []);
+      assert.deepEqual((await c.query(
+        'SELECT active,deleted_at IS NOT NULL AS deleted FROM account WHERE id=$1', [worker],
+      )).rows, [{ active: false, deleted: true }]);
+    });
   });
   await t.test(
     'employee avatar shares both authenticated surfaces; logical deletions revoke access and retain history',

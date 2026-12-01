@@ -35,6 +35,10 @@ import {
 } from './shared';
 import { createWorkspace } from '../../server/store';
 import { assertStudioDailyReady } from '../../server/database-readiness';
+import {
+  applyEmployeeStock, checkEmployeeStockRollback, confirmedEmployeeLinks,
+  employeeStockPlan, linkConfirmedEmployees, undoEmployeeStock,
+} from './employee-stock';
 import { requireStudioHealth } from './studio-health';
 import { newProject, defaultTrades, emptyData, prepareWorkspace } from '../../src/lib/model';
 const hashFile = async (file: string) => {
@@ -576,6 +580,38 @@ export async function afterRestart(configDir: string, origin: string, ca: string
     agent.destroy();
   }
 }
+async function employeeOperation(op: string, path: string, input?: string) {
+  const c = config(path);
+  if (c.db !== 'chunmo_staging' || c.port !== 5432 || c.roles.app.name !== 'cm_stg_app')
+    throw Error('员工存量操作：正式数据库配置不匹配');
+  const readOnly = op === 'employee-stock-preview' || (op === 'employee-stock-rollback' && !input);
+  if ((op === 'employee-stock-clean' || (op === 'employee-stock-rollback' && input)) &&
+      !/^[0-9a-f]{64}$/.test(input ?? ''))
+    throw Error('员工存量操作：预览批次编号无效');
+  const db = await connection(c, 'app');
+  try {
+    await db.query('BEGIN ISOLATION LEVEL REPEATABLE READ' + (readOnly ? ' READ ONLY' : ''));
+    await db.query("SET LOCAL lock_timeout='5s'");
+    let result;
+    if (op === 'employee-stock-preview') result = (await employeeStockPlan(db)).report;
+    else if (op === 'employee-stock-clean') result = await applyEmployeeStock(db, input!);
+    else if (op === 'employee-stock-link') {
+      const entries = confirmedEmployeeLinks.parse(JSON.parse(readFileSync(input!, 'utf8')));
+      result = await linkConfirmedEmployees(db, entries);
+    } else {
+      if (input) result = await undoEmployeeStock(db, input);
+      await checkEmployeeStockRollback(db);
+    }
+    await db.query('COMMIT');
+    if (result) console.log(JSON.stringify(result, null, 2));
+  } catch (e) {
+    await db.query('ROLLBACK').catch(() => {});
+    const failure = e as { message: string; code?: string };
+    throw Error('员工存量操作：' + (failure.code ? '数据库错误 ' + failure.code : failure.message));
+  } finally {
+    await db.end();
+  }
+}
 async function main() {
   const [op, path, a, b] = process.argv.slice(2);
   if (op === 'config') initConfig(path);
@@ -608,6 +644,8 @@ async function main() {
   else if (op === 'smoke') await smoke(path, a, b);
   else if (op === 'read-only-smoke') await readOnlySmoke(path, a, b);
   else if (op === 'studio-db-ready') await studioDatabaseReady(path);
+  else if (['employee-stock-preview', 'employee-stock-clean', 'employee-stock-rollback', 'employee-stock-link'].includes(op))
+    await employeeOperation(op, path, a);
   else if (op === 'after-restart') await afterRestart(path, a, b);
   else if (op === 'cleanup') await cleanup(path);
   else throw Error('Unsupported operation');
@@ -626,6 +664,7 @@ if (process.argv[1]?.endsWith('/ops.mjs') || process.argv[1]?.endsWith('/ops.ts'
       'Partial config:',
       'Invalid retained keys:',
       'Isolated restore failed;',
+      '员工存量操作：',
     ];
     const detail =
       e.message && safe.some((x) => e.message!.startsWith(x))
