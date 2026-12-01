@@ -6,6 +6,7 @@ import {
   staffOwnerRoutes,
   type OwnerPortalOptions,
 } from './owner-portal';
+import { changeEmployee, employeeLifecycleRoutes, employeePreviewStamp } from './employee-lifecycle';
 import { studioDailyRoutes } from './studio-daily';
 import { runningRelease } from './release';
 import { photoGeocodeRoutes } from './photo-geocode';
@@ -264,9 +265,11 @@ export function createApp({
   });
   staffOwnerRoutes(app, ownerPortal);
   if (ownerPortal) ownerDesignStaffRoutes(app);
-  staffWechatAccounts(app, unifiedLogin, (id) => {
+  const revokeEmployeeStreams = (id: string) => {
     for (const stream of streams) if (stream.accountId === id) stream.close();
-  });
+  };
+  staffWechatAccounts(app, unifiedLogin, revokeEmployeeStreams);
+  employeeLifecycleRoutes(app, revokeEmployeeStreams, unifiedLogin);
   if (ownerPortal && ownerPurchasesEnabled()) staffOwnerPurchaseRoutes(app);
   purchaseRoutes(app);
   recordRoutes(app);
@@ -815,6 +818,7 @@ export function createApp({
           .object({
             active: z.boolean().optional(),
             reason: z.enum(['departure']).optional(),
+            stamp: employeePreviewStamp.optional(),
             displayName: displayNameSchema.optional(),
             password: passwordSchema.optional(),
           })
@@ -838,28 +842,29 @@ export function createApp({
           }
         }
         await transaction(async (c) => {
+          if (body.active !== undefined)
+            await changeEmployee(c, req.actor!, String(req.params.id),
+              body.active ? 'restore' : body.reason === 'departure' ? 'depart' : 'suspend', body.stamp);
+          if (!pwd && body.displayName === undefined) return;
           const q = await c.query(
-            `UPDATE account SET active=COALESCE($3,active),password_hash=COALESCE($4,password_hash),display_name=COALESCE($5,display_name)
+            `UPDATE account SET password_hash=COALESCE($3,password_hash),display_name=COALESCE($4,display_name)
             WHERE id=$1 AND workspace_id=$2 AND to_jsonb(account)->>'deleted_at' IS NULL RETURNING id`,
             [
               req.params.id,
               req.actor!.workspaceId,
-              body.active ?? null,
               pwd ?? null,
               body.displayName ?? null,
             ],
           );
           if (!q.rowCount) throw new ApiError(404, '账号不存在');
-          if (body.password || body.active !== undefined)
+          if (body.password)
             await c.query('DELETE FROM auth_session WHERE account_id=$1', [req.params.id]);
           await audit(c, req.actor!, 'account.update', undefined, {
             entityType: 'account',
             entityId: String(req.params.id),
             operation: 'update',
-            after: body.reason ? { reason: body.reason } : undefined,
-            changedFields: Object.keys(body)
-              .filter((key) => key !== 'reason')
-              .map((k) => (k === 'password' ? 'passwordChanged' : k)),
+            changedFields: [...(pwd ? ['passwordChanged'] : []),
+              ...(body.displayName === undefined ? [] : ['displayName'])],
           });
         });
         if (body.password || body.active !== undefined)
@@ -1204,6 +1209,7 @@ export function createApp({
         lastRecord = '',
         lastMention = '',
         lastAssessment = '',
+        lastStudio = '',
         ticks = 0;
       const finish = (expired = false) => {
         if (closed) return;
@@ -1245,14 +1251,20 @@ export function createApp({
             finish(true);
             return;
           }
-          const q = await pool.query('SELECT revision FROM workspace_state WHERE workspace_id=$1', [
-            actor.workspaceId,
-          ]);
+          const q = await pool.query(
+            `SELECT w.revision,coalesce(s.version::text,'0') AS studio_version FROM workspace_state w
+             LEFT JOIN studio_daily s ON s.workspace_id=w.workspace_id WHERE w.workspace_id=$1`,
+            [actor.workspaceId],
+          );
           if (closed) return;
           const revision = Number(q.rows[0].revision);
           if (revision !== last) {
             last = revision;
             res.write(`event: revision\ndata: ${JSON.stringify({ revision })}\n\n`);
+          }
+          if (q.rows[0].studio_version !== lastStudio) {
+            lastStudio = q.rows[0].studio_version;
+            res.write('event: studio-daily\ndata: {}\n\n');
           }
           const recordRevision = String(
             (

@@ -1,3 +1,4 @@
+import { selectablePerson } from '../lib/people';
 import { primaryPerson, linkedAssessmentView, linkedDailyView } from '../lib/person-links';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { cloudApi, queueCloudRecord, CloudError } from '../lib/cloud';
@@ -255,7 +256,7 @@ export function AssessmentPanel({ data, isCloud }: { data: Data; isCloud: boolea
 
   const people = (data.people ?? []).filter(
     (p) =>
-      p.role === '施工人员' && p.active && !p.deleted && !p.identityLink && !p.hiddenFromSelectors,
+      p.role === '施工人员' && selectablePerson(p),
   );
   const personNames = new Map([
     ...statisticsRows.map((r) => [r.personId, r.personName] as const),

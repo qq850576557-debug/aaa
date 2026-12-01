@@ -77,9 +77,12 @@ export function StudioDaily({ cloud, compact = false }: { cloud: boolean; compac
     };
     document.addEventListener('visibilitychange', visible);
     window.addEventListener('pageshow', restored);
+    const changed = () => void load();
+    window.addEventListener('chunmo-studio-daily-changed', changed);
     return () => {
       document.removeEventListener('visibilitychange', visible);
       window.removeEventListener('pageshow', restored);
+      window.removeEventListener('chunmo-studio-daily-changed', changed);
     };
   }, [cloud, load]);
   useEffect(() => {
@@ -217,7 +220,7 @@ export function StudioDaily({ cloud, compact = false }: { cloud: boolean; compac
       return;
     }
     const r = old
-      ? { ...old, text: text.trim(), people }
+      ? { ...old, text: text.trim(), people, needsAssignment: people.some((id) => !old.people.includes(id)) ? undefined : old.needsAssignment }
       : {
           id: newRuleId.current,
           text: text.trim(),
@@ -240,7 +243,7 @@ export function StudioDaily({ cloud, compact = false }: { cloud: boolean; compac
     rules.map((r) => (
       <div className="sd-rule-line" key={r.id}>
         <span className="sd-dot" aria-hidden="true" />
-        <p>{r.text}</p>
+        <p>{r.text} {r.needsAssignment && <small className="sd-pending">待重新分配</small>}</p>
       </div>
     ));
   const next = rotation && state ? rotationPreview(rotation, state.day) : [];
@@ -314,7 +317,7 @@ export function StudioDaily({ cloud, compact = false }: { cloud: boolean; compac
             </div>
           </header>
           <div className="sd-card-content">
-            {rotation ? (
+            {rotation && next.length ? (
               <>
                 <p className="sd-caption">
                   {next[0].current ? '当前轮值' : '待轮值'} · 每{rotation.interval}天轮换
@@ -329,7 +332,7 @@ export function StudioDaily({ cloud, compact = false }: { cloud: boolean; compac
             ) : (
               <>
                 <p className="sd-empty">暂无轮换安排</p>
-                {state && (
+                {state && !rotation && (
                   <small>
                     原周排班：今日 {duty(state.value, state.day).map(name).join('、') || '暂无安排'}
                     ；明日{' '}
@@ -402,7 +405,7 @@ export function StudioDaily({ cloud, compact = false }: { cloud: boolean; compac
                       onClick={() => openRule(r.id)}
                     >
                       <span className="sd-rule-title" title={r.text}>
-                        {r.text}
+                        {r.text}{r.needsAssignment ? ' · 待重新分配' : ''}
                       </span>
                     </button>
                   ))}
@@ -428,7 +431,7 @@ export function StudioDaily({ cloud, compact = false }: { cloud: boolean; compac
                       dirty.current = true;
                       setPeople(ids);
                     }}
-                    all
+                    all={!state.value.rules.find((r) => r.id === ruleId)?.needsAssignment}
                   />
                   <footer>
                     {ruleId && state.value.rules.some((r) => r.id === ruleId) && (

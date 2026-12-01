@@ -1,15 +1,14 @@
 import { z } from 'zod';
 import { dateOK } from './model';
 const date = z.string().refine(dateOK, '请选择有效日期');
-const people = z
+const roster = z
   .array(z.string().min(1).max(100))
-  .min(1)
   .max(200)
   .refine((x) => new Set(x).size === x.length, '人员不能重复');
 export const rotationSchema = z
   .object({
     interval: z.union([z.literal(3), z.literal(7)]),
-    people,
+    people: roster,
     start: date,
     currentDate: date,
     position: z.number().int().min(0),
@@ -30,14 +29,14 @@ export const rotationSchema = z
       .max(10000),
   })
   .strict()
-  .refine((x) => x.position < x.people.length);
+  .refine((x) => x.position < Math.max(1, x.people.length));
 export type Rotation = z.infer<typeof rotationSchema>;
 const roundKey = z.object({ person: z.string().min(1).max(100), planned: date });
 export const rotationCommand = z.discriminatedUnion('action', [
   z.object({
     action: z.literal('configure'),
     interval: z.union([z.literal(3), z.literal(7)]),
-    people,
+    people: roster.refine((x) => x.length > 0, '请选择轮换人员'),
     start: date,
     currentDate: date,
   }),
@@ -72,6 +71,7 @@ function roundAt(r: Rotation, index: number) {
   };
 }
 export function rotationPreview(r: Rotation, day: string, count = 3) {
+  if (!r.people.length) return [];
   const first = Math.max(0, Math.floor(offset(r, day)));
   return Array.from({ length: count }, (_, i) => {
     const round = roundAt(r, first + i);
@@ -79,6 +79,7 @@ export function rotationPreview(r: Rotation, day: string, count = 3) {
   });
 }
 export function rotationBetween(r: Rotation, from: string, to: string) {
+  if (!r.people.length) return [];
   const first = Math.max(0, Math.ceil(offset(r, from)));
   const last = Math.floor(offset(r, to));
   return Array.from({ length: Math.max(0, last - first + 1) }, (_, i) => roundAt(r, first + i));
@@ -96,14 +97,17 @@ export function changeRotation(
       people: cmd.people,
       start: cmd.start,
       currentDate: cmd.currentDate,
-      position: old ? Math.max(0, cmd.people.indexOf(rotationPreview(old, day, 1)[0].person)) : 0,
+      position: Math.max(
+        0,
+        cmd.people.indexOf((old && rotationPreview(old, day, 1)[0]?.person) || ''),
+      ),
       history: old?.history || [],
       corrections: old?.corrections || [],
     });
   if (!old) throw Error('请先设置参与人员和轮换日期');
   if (cmd.action === 'complete') {
     const round = rotationPreview(old, day, 1)[0];
-    if (cmd.round.person !== round.person || cmd.round.planned !== round.planned)
+    if (!round || cmd.round.person !== round.person || cmd.round.planned !== round.planned)
       throw new RotationConflict('当前轮次已变化，请核对后重新确认');
     if (old.history.some((h) => h.person === round.person && h.planned === round.planned))
       throw new RotationConflict('该轮次已记录完成');
@@ -128,6 +132,7 @@ export function changeRotation(
   if (!last || last.id !== cmd.roundId)
     throw new RotationConflict('最近一次完成记录已变化，请核对后重新确认');
   if (cmd.reschedule) {
+    if (!old.people.length) throw Error('请先设置参与人员和轮换日期');
     const priorDates = [
       last.planned,
       last.actual,
@@ -146,6 +151,19 @@ export function changeRotation(
     currentDate: cmd.reschedule ? addDays(cmd.actual, old.interval) : old.currentDate,
     corrections: [...old.corrections, { id, roundId: last.id, actual: cmd.actual, at }],
   });
+}
+export function removeDutyStaff(r: Rotation, removed: Set<string>, day: string): Rotation {
+  const people = r.people.filter((id) => !removed.has(id));
+  if (people.length === r.people.length) return r;
+  const rounds = rotationPreview(r, day, r.people.length);
+  const current = rounds[0];
+  const successor = rounds.find(({ person }) => !removed.has(person));
+  return {
+    ...r,
+    people,
+    currentDate: current.planned,
+    position: successor ? people.indexOf(successor.person) : 0,
+  };
 }
 export function effectiveActual(r: Rotation, round: Rotation['history'][number]) {
   return r.corrections.filter((x) => x.roundId === round.id).at(-1)?.actual || round.actual;

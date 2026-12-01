@@ -1,4 +1,4 @@
-import { rotationSchema } from './studio-rotation';
+import { removeDutyStaff, rotationSchema } from './studio-rotation';
 import { z } from 'zod';
 import { dateOK, plus } from './model';
 const date = z.string().refine((v) => v === '' || dateOK(v));
@@ -12,6 +12,7 @@ export const dailyRule = z
     text: z.string().trim().min(1).max(2000),
     enabled: z.boolean(),
     people: ids,
+    needsAssignment: z.literal(true).optional(),
     weekdays: z.array(z.number().int().min(0).max(6)).max(7),
     from: date,
     to: date,
@@ -50,6 +51,26 @@ export const ruleActive = (r: StudioSettings['rules'][number], day: string) =>
   r.weekdays.includes(weekDay(day));
 export const duty = (s: StudioSettings, day: string) =>
   s.exceptions.find((x) => x.date === day)?.people ?? s.weekly[weekDay(day)];
+export function removeStudioStaff(
+  value: StudioSettings,
+  removed: Set<string>,
+  day: string,
+): StudioSettings {
+  const keep = (ids: string[]) => ids.filter((id) => !removed.has(id));
+  return {
+    ...value,
+    rules: value.rules.map((rule) =>
+      (rule.to && rule.to < day) || !rule.people.some((id) => removed.has(id))
+        ? rule
+        : { ...rule, people: keep(rule.people), needsAssignment: true },
+    ),
+    weekly: value.weekly.map(keep),
+    exceptions: value.exceptions.map((item) =>
+      item.date < day ? item : { ...item, people: keep(item.people) },
+    ),
+    ...(value.rotation && { rotation: removeDutyStaff(value.rotation, removed, day) }),
+  };
+}
 export function studioWeek(day: string) {
   const offset = (weekDay(day) + 6) % 7;
   return Array.from({ length: 7 }, (_, i) => plus(day, i - offset));

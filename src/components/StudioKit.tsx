@@ -15,13 +15,14 @@ export function PeoplePicker({
   const unknown = value
     .filter((id) => !users.some((u) => u.id === id))
     .map((id) => ({ id, name: '已停用账号', active: false }));
+  const available = users.filter((u) => u.active !== false || value.includes(u.id));
   const ordered = all
-    ? [...users, ...unknown]
+    ? [...available, ...unknown]
     : [
         ...value.map(
           (id) => users.find((u) => u.id === id) || { id, name: '已停用账号', active: false },
         ),
-        ...users.filter((u) => !value.includes(u.id)),
+        ...available.filter((u) => !value.includes(u.id)),
       ];
   const move = (id: string, delta: number) => {
     const i = value.indexOf(id),

@@ -1,3 +1,4 @@
+import { availableStaffIds } from './people';
 import { z } from 'zod';
 import { addDays, differenceInCalendarDays, format, isValid, parseISO } from 'date-fns';
 
@@ -186,6 +187,8 @@ export const personSchema = z
       .strict()
       .optional(),
     hiddenFromSelectors: z.boolean().optional(),
+    employeeAccountId: uid.optional(),
+    employmentStatus: z.enum(['suspended', 'departed', 'deleted']).optional(),
   })
   .strict();
 export type Person = z.infer<typeof personSchema>;
@@ -469,6 +472,7 @@ export function removeProject(d: Data, pid: string): Data {
 export function copyProject(d: Data, source: Project): { data: Data; project: Project } {
   const project = {
     ...source,
+    ...(source.staffIds && { staffIds: availableStaffIds(d, source.staffIds) }),
     id: id(),
     name: `${source.name}（副本）`.slice(0, 100),
     archived: false,
@@ -494,7 +498,10 @@ export function copyProject(d: Data, source: Project): { data: Data; project: Pr
         ...d.trades,
         ...d.trades
           .filter((x) => x.projectId === source.id)
-          .map((x) => ({ ...x, id: tradeMap.get(x.id)!, projectId: project.id })),
+          .map((x) => ({
+            ...x, id: tradeMap.get(x.id)!, projectId: project.id,
+            ...(x.staffIds && { staffIds: availableStaffIds(d, x.staffIds) }),
+          })),
       ],
       tasks: [
         ...d.tasks,
@@ -503,6 +510,7 @@ export function copyProject(d: Data, source: Project): { data: Data; project: Pr
           .map((x) => ({
             ...x,
             id: taskMap.get(x.id)!,
+            ...(x.staffIds && { staffIds: availableStaffIds(d, x.staffIds) }),
             ...(x.groupId ? { groupId: groups.get(x.groupId)! } : {}),
             ...(x.dependsOn ? { dependsOn: x.dependsOn.map((dep) => taskMap.get(dep)!) } : {}),
             tradeId: tradeMap.get(x.tradeId)!,

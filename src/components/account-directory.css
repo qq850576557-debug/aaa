@@ -234,3 +234,40 @@ button.directory-more:hover {
 .directory-menu .directory-delete {
   color: #924f48;
 }
+
+.directory-lifecycle .modal-body {
+  display: grid;
+  gap: 12px;
+}
+.directory-lifecycle .modal-body > :where(p, fieldset) {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.directory-lifecycle .check small {
+  display: block;
+  color: var(--muted, #59695f);
+}
+.directory-impact > div,
+.directory-impact summary {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--line, #dce4db);
+}
+.directory-impact ul {
+  margin: 8px 0;
+  padding-inline-start: 20px;
+}
+
+.directory-impact summary {
+  cursor: pointer;
+}
+.directory-impact summary strong::after {
+  content: '⌄';
+  display: inline-block;
+  margin-inline-start: 8px;
+}
+.directory-impact details[open] summary strong::after {
+  transform: rotate(180deg);
+}

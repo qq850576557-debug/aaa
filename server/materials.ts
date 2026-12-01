@@ -1,11 +1,12 @@
+import { selectablePerson } from '../src/lib/people';
 import type { Express } from 'express';
 import type { PoolClient } from 'pg';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { owner, type AuthRequest } from './auth';
 import { transaction } from './db';
-import { ApiError, audit, hash, type Actor } from './store';
-import { parseBackup, today, isHistorical, type Data } from '../src/lib/model';
+import { ApiError, audit, getState, hash, type Actor } from './store';
+import { today, isHistorical, type Data } from '../src/lib/model';
 import {
   materialSchema,
   projectMaterialSchema,
@@ -51,10 +52,7 @@ export async function load(c: PoolClient, a: Actor) {
       a.workspaceId,
     ])
   ).rows.map((r) => r.payload);
-  const data = parseBackup(
-    (await c.query('SELECT data FROM workspace_state WHERE workspace_id=$1', [a.workspaceId]))
-      .rows[0].data,
-  );
+  const { data } = await getState(c, a.workspaceId);
   return {
     state: {
       materials: lists[0],
@@ -307,8 +305,10 @@ export function materialRoutes(app: Express) {
               (!t || t.projectId !== x.projectId || (x.tradeId && t.tradeId !== x.tradeId))
             )
               throw new ApiError(400, '任务与项目/工种不匹配');
-            if (x.staffIds.some((id) => !data.people?.some((p) => p.id === id && !p.deleted)))
-              throw new ApiError(400, '请选择已登记人员');
+            const previous = old && 'staffIds' in old ? old.staffIds : [];
+            if (x.staffIds.some((id) => !previous.includes(id) &&
+              !data.people?.some((p) => p.id === id && selectablePerson(p))))
+              throw new ApiError(400, '请选择可参与分配的人员');
             if (
               old &&
               'projectId' in old &&

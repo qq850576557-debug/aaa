@@ -1,17 +1,44 @@
-import { rotationCommand, changeRotation, RotationConflict } from '../src/lib/studio-rotation';
+import {
+  rotationCommand,
+  changeRotation,
+  RotationConflict,
+  type RotationCommand,
+} from '../src/lib/studio-rotation';
 import type { Express } from 'express';
 import { z } from 'zod';
 import { owner, type AuthRequest } from './auth';
 import { transaction } from './db';
 import { ApiError, audit, hash } from './store';
 import { canonical } from '../src/lib/history';
-import { studioSettings, emptyStudio, studioDay, ruleActive } from '../src/lib/studio-daily';
+import {
+  studioSettings,
+  emptyStudio,
+  studioDay,
+  ruleActive,
+  removeStudioStaff,
+  type StudioSettings,
+} from '../src/lib/studio-daily';
 import { assertStudioDailyReady } from './database-readiness';
+function currentSettings(value: StudioSettings, active: Set<string>, day: string) {
+  const ids = [
+    ...value.weekly.flat(),
+    ...value.exceptions.flatMap((item) => item.people),
+    ...value.rules.flatMap((rule) => rule.people),
+    ...(value.rotation?.people ?? []),
+  ];
+  return removeStudioStaff(value, new Set(ids.filter((id) => !active.has(id))), day);
+}
+const added = (next: string[], previous: string[] = []) =>
+  next.filter((id) => !previous.includes(id));
+
 export function studioDailyRoutes(app: Express) {
   app.get('/api/studio-daily', async (req: AuthRequest, res, next) => {
     try {
       const result = await transaction(async (c) => {
         await assertStudioDailyReady(c);
+        await c.query('SELECT revision FROM workspace_state WHERE workspace_id=$1 FOR SHARE', [
+          req.actor!.workspaceId,
+        ]);
         const row = (
           await c.query(
             'SELECT version,value,updated_at AS "updatedAt" FROM studio_daily WHERE workspace_id=$1',
@@ -24,13 +51,18 @@ export function studioDailyRoutes(app: Express) {
             [req.actor!.workspaceId],
           )
         ).rows;
-        const value = row?.value || emptyStudio();
         const now = Date.now();
         const day = studioDay(now);
+        const value = currentSettings(
+          row?.value ?? emptyStudio(),
+          new Set(users.filter((u) => u.active).map((u) => u.id)),
+          day,
+        );
         if (!req.actor!.owner)
           value.rules = value.rules.filter(
-            (r: any) =>
-              ruleActive(r, day) && (!r.people.length || r.people.includes(req.actor!.id)),
+            (r) =>
+              ruleActive(r, day) &&
+              (r.people.includes(req.actor!.id) || (!r.people.length && !r.needsAssignment)),
           );
         return {
           version: row?.version || 0,
@@ -89,53 +121,69 @@ export function studioDailyRoutes(app: Express) {
         ).rows[0];
         if ((old?.version || 0) !== b.version)
           throw new ApiError(409, '设置已被其他负责人修改，请保留草稿并重新读取');
-        let value: any;
-        if (rotation) {
-          try {
-            const now = Date.now();
-            value = {
-              ...(old?.value || emptyStudio()),
-              rotation: changeRotation(
-                old?.value.rotation,
-                b.value as any,
-                b.requestId,
-                new Date(now).toISOString(),
-                studioDay(now),
-              ),
-            };
-          } catch (e) {
-            throw new ApiError(e instanceof RotationConflict ? 409 : 400, (e as Error).message);
-          }
-        } else {
-          value = b.value;
-          if (value.rotation && canonical(value.rotation) !== canonical(old?.value.rotation))
-            throw new ApiError(400, '轮值请使用专用操作，历史不能覆盖');
-          if (old?.value.rotation) value = { ...value, rotation: old.value.rotation };
-        }
-        const people = [
-          ...value.rules
-            .filter(
-              (r: any) =>
-                canonical(r.people) !==
-                canonical(old?.value.rules.find((x: any) => x.id === r.id)?.people),
-            )
-            .flatMap((r: any) => r.people),
-          ...(rotation && (b.value as any).action === 'configure' ? value.rotation.people : []),
-          ...(!rotation && canonical(value.weekly) !== canonical(old?.value.weekly)
-            ? value.weekly.flat()
-            : []),
-          ...(!rotation && canonical(value.exceptions) !== canonical(old?.value.exceptions)
-            ? value.exceptions.flatMap((x: any) => x.people)
-            : []),
-        ];
-        const valid = new Set(
+        const valid = new Set<string>(
           (
             await c.query('SELECT id FROM account WHERE workspace_id=$1 AND active', [
               a.workspaceId,
             ])
           ).rows.map((r) => r.id),
         );
-        if (people.some((id) => !valid.has(id)))
+        const now = Date.now();
+        const day = studioDay(now);
+        const previous = currentSettings(old?.value ?? emptyStudio(), valid, day);
+        const cmd = rotation ? (b.value as RotationCommand) : undefined;
+        let value: StudioSettings;
+        let newPeople: string[];
+        if (cmd) {
+          try {
+            value = {
+              ...previous,
+              rotation: changeRotation(
+                previous.rotation,
+                cmd,
+                b.requestId,
+                new Date(now).toISOString(),
+                day,
+              ),
+            };
+            newPeople = cmd.action === 'configure' ? cmd.people : [];
+          } catch (e) {
+            throw new ApiError(e instanceof RotationConflict ? 409 : 400, (e as Error).message);
+          }
+        } else {
+          const settings = b.value as StudioSettings;
+          if (
+            settings.rotation &&
+            ![old?.value.rotation, previous.rotation].some(
+              (r) => canonical(settings.rotation) === canonical(r),
+            )
+          )
+            throw new ApiError(400, '轮值请使用专用操作，历史不能覆盖');
+          value = {
+            ...settings,
+            rotation: previous.rotation,
+            rules: settings.rules.map((rule) => {
+              const before = previous.rules.find((item) => item.id === rule.id);
+              // Editing text must not convert a vacant rule into a company-wide assignment.
+              return before?.needsAssignment && !added(rule.people, before.people).length
+                ? { ...rule, needsAssignment: true }
+                : rule;
+            }),
+          };
+          newPeople = [
+            ...value.rules.flatMap((rule) =>
+              added(rule.people, previous.rules.find((item) => item.id === rule.id)?.people),
+            ),
+            ...value.weekly.flatMap((ids, i) => added(ids, previous.weekly[i])),
+            ...value.exceptions.flatMap((item) =>
+              added(
+                item.people,
+                previous.exceptions.find((prior) => prior.date === item.date)?.people,
+              ),
+            ),
+          ];
+        }
+        if (newPeople.some((id) => !valid.has(id)))
           throw new ApiError(400, '请选择当前工作室有效账号');
         const version = b.version + 1;
         await c.query(
@@ -153,8 +201,8 @@ export function studioDailyRoutes(app: Express) {
           entityType: 'studio_daily',
           entityId: a.workspaceId,
           operation: 'update',
-          changedFields: rotation
-            ? ['rotation:' + (b.value as any).action]
+          changedFields: cmd
+            ? ['rotation:' + cmd.action]
             : ['rules', 'weekly', 'exceptions', 'cleaning'],
         });
         return { version };

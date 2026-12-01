@@ -305,6 +305,9 @@ test('real PostgreSQL roles, employee CSRF, invitation, two households, revocati
       ('w','p2','{"name":"二号住宅","status":"筹备中","address":"PRIVATE-ADDRESS"}'),
       ('other','secret','{"name":"外部住宅"}');
     COMMIT;`);
+  await admin.query("INSERT INTO workspace_state VALUES('w',0,$1,$2)", [
+    JSON.stringify(emptyData()), JSON.stringify(emptyHistory()),
+  ]);
   const founder = '1'.repeat(64),
     employee = '2'.repeat(64);
   await admin.query(
@@ -669,7 +672,7 @@ test('real PostgreSQL roles, employee CSRF, invitation, two households, revocati
         ],
         purchases: [original],
       };
-      await admin.query("INSERT INTO workspace_state VALUES('w',0,$1,$2)", [
+      await admin.query("UPDATE workspace_state SET data=$1,history=$2 WHERE workspace_id='w'", [
         JSON.stringify(fixtures),
         JSON.stringify(emptyHistory()),
       ]);
@@ -2394,6 +2397,179 @@ test('real PostgreSQL roles, employee CSRF, invitation, two households, revocati
   assert.equal((await request(projects, 'GET', undefined, '', tokenB)).status, 200);
   assert.equal((await request('/mini-owner/v1/auth/logout', 'POST', {}, '', tokenB)).status, 200);
   assert.equal((await request(projects, 'GET', undefined, '', tokenB)).status, 401);
+  await t.test('employee lifecycle is atomic across sessions, assignments and studio history', async () => {
+    const w = 'lifecycle', manager = 'lifecycle-admin', worker = 'lifecycle-staff', peer = 'lifecycle-peer';
+    const adminToken = 'a5'.repeat(32), workerToken = 'b5'.repeat(32), peerToken = 'c5'.repeat(32);
+    const miniToken = 'd5'.repeat(32);
+    await admin.query('BEGIN');
+    try {
+      await admin.query('INSERT INTO cloud_workspace VALUES($1,$2,$3)', [w, '员工生命周期联调', manager]);
+      await admin.query(
+        "INSERT INTO account(id,workspace_id,login,password_hash,role,display_name) VALUES ($1,$4,$1,'unused','owner','朱负责人'),($2,$4,$2,'unused','employee','赵设计'),($3,$4,$3,'unused','employee','周监理')",
+        [manager, worker, peer, w],
+      );
+      await admin.query(
+        'INSERT INTO workspace_state VALUES($1,0,$2,$3)',
+        [w, JSON.stringify(emptyData()), JSON.stringify(emptyHistory())],
+      );
+      await admin.query('COMMIT');
+    } catch (error) {
+      await admin.query('ROLLBACK');
+      throw error;
+    }
+    const addSession = (account: string, token: string) => admin.query(
+      "INSERT INTO auth_session(token_hash,account_id,expires_at) VALUES($1,$2,now()+interval '1 day')",
+      [hash(token), account],
+    );
+    await Promise.all([addSession(manager, adminToken), addSession(worker, workerToken),
+      addSession(worker, miniToken), addSession(peer, peerToken)]);
+    const active = (await request('/studio-daily', 'GET', undefined, adminToken)).body.day;
+    const expired = plus(active, -7), future = plus(active, 4);
+    const project = { ...newProject(), name: '员工联调住宅', id: 'lifecycle-home', start: expired, end: future, staffIds: ['designer'] };
+    const people = [
+      { id: 'designer', name: '赵设计', role: '设计人员', active: true, notes: '', trade: '主案' },
+      { id: 'external', name: '赵设计', role: '施工人员', active: true, notes: '', trade: '木工' },
+    ];
+    const trade = { id: 'stage', projectId: project.id, name: '准备', color: '#244e42', defaultColor: '#244e42', order: 0, staffIds: ['designer'] };
+    const task = { id: 'open', projectId: project.id, tradeId: trade.id, name: '确认图纸', start: active,
+      end: future, owner: '', notes: '', status: '进行中', staffAssignment: 'inherit' };
+    const data = { ...emptyData(), projects: [project], trades: [trade], people,
+      tasks: [task, { ...task, id: 'done', name: '历史量房', status: '已完成' }] };
+    const initial = await request('/workspace', 'PUT', { revision: 0, data }, adminToken);
+    assert.equal(initial.status, 200, JSON.stringify(initial.body));
+    await admin.query(
+      "INSERT INTO work_record(workspace_id,id,project_id,project_name,title,status,version,created_by,created_name,updated_by,updated_name) VALUES($1,'historical',$2,'员工联调住宅','历史现场记录','已完成',1,$3,'赵设计',$3,'赵设计')",
+      [w, project.id, worker],
+    );
+    await admin.query('INSERT INTO project_permission VALUES($1,$2,$3,true)', [w, project.id, worker]);
+    const completed = { id: randomUUID(), person: worker, planned: expired, actual: expired, interval: 3, at: new Date().toISOString() };
+    const rule = (text: string, ids: string[], to = '') => ({
+      id: randomUUID(), text, enabled: true, people: ids, weekdays: [0, 1, 2, 3, 4, 5, 6], from: '', to,
+    });
+    const duty = {
+      rules: [rule('个人任务', [worker]), rule('共同任务', [worker, peer]), rule('已结束规则', [worker], expired)],
+      weekly: [[worker], [], [], [], [], [], []],
+      exceptions: [{ date: expired, people: [worker] }, { date: future, people: [worker, peer] }],
+      cleaning: '',
+      rotation: { interval: 3, people: [peer, worker], position: 0, start: expired, currentDate: active, history: [completed], corrections: [] },
+    };
+    await admin.query('INSERT INTO studio_daily VALUES($1,1,$2,$3,now())', [w, JSON.stringify(duty), manager]);
+    const path = '/accounts/' + worker;
+    const preview = async () => {
+      const lookup = await request(path + '/lifecycle', 'GET', undefined, adminToken);
+      assert.equal(lookup.status, 200, JSON.stringify(lookup.body));
+      return lookup.body;
+    };
+    assert.equal((await request(path + '/lifecycle', 'GET', undefined, peerToken)).status, 403);
+    const unbound = await preview();
+    assert.equal(unbound.projects.length, 0);
+    assert.equal(unbound.rules.length, 2);
+    const link = await request(path + '/person-links', 'PUT', { stamp: unbound.stamp, people: ['designer'] }, adminToken);
+    assert.equal(link.status, 200, JSON.stringify(link.body));
+    assert.equal((await request(path, 'PATCH', { stamp: unbound.stamp, active: false }, adminToken)).status, 409);
+    const linked = await preview();
+    assert.deepEqual(linked.projects, [{ id: project.id, name: project.name }]);
+    assert.deepEqual(linked.tasks.map((x: { id: string }) => x.id), ['open']);
+    assert.equal(linked.duty.inRotation, true);
+    assert.deepEqual(linked.duty.exceptions, [future]);
+
+    const screenshots = process.env.CHUNMO_V21_SCREENSHOTS;
+    if (screenshots) {
+      const { chromium, expect } = await import('@playwright/test');
+      await mkdir(screenshots, { recursive: true });
+      const browser = await chromium.launch({ executablePath: '/usr/bin/chromium', args: ['--no-sandbox'] });
+      try {
+        for (const width of [1440, 810]) {
+          const page = await browser.newPage({ viewport: { width, height: 760 }, reducedMotion: width === 810 ? 'reduce' : 'no-preference' });
+          await page.context().addCookies([{ name: 'chunmo_session', value: adminToken, url: base + '/api' }]);
+          await page.addInitScript(() => sessionStorage.setItem('chunmo-space', 'cloud'));
+          await page.goto(base + '/');
+          await page.getByRole('button', { name: '账号管理', exact: true }).click();
+          const menu = page.getByRole('button', { name: '赵设计的操作', exact: true });
+          await menu.press('Enter');
+          await page.locator('.directory-menu:popover-open').getByRole('button', { name: '停用 / 离职' }).click();
+          const panel = page.getByRole('dialog', { name: '停用员工账号 · 赵设计' });
+          await expect(panel.getByText('1 个')).toBeVisible();
+          await panel.getByRole('combobox', { name: '处理方式' }).selectOption('depart');
+          const departure = page.getByRole('dialog', { name: '确认员工离职 · 赵设计' });
+          await departure.locator('summary').first().click();
+          await expect(departure.getByText('员工联调住宅', { exact: true })).toBeVisible();
+          await expect(departure.getByRole('button', { name: '确认离职' })).toBeEnabled();
+          const box = (await departure.boundingBox())!;
+          assert.ok(box.x >= 0 && box.x + box.width <= width);
+          assert.ok(box.y >= 0 && box.y + box.height <= 760);
+          await departure.screenshot({ path: join(screenshots, `员工离职关联预览-${width}.png`) });
+          await departure.getByRole('button', { name: '取消' }).click();
+          await expect(departure).toHaveCount(0);
+          await page.close();
+        }
+      } finally {
+        await browser.close();
+      }
+    }
+    assert.equal(await (await fetch(base + '/api/mini-employee/v1/profile', {
+      headers: { Cookie: 'chunmo_session=' + miniToken, Referer: 'https://servicewechat.com/wx1111111111111111/0/page-frame.html' },
+    })).status, 200);
+    const suspend = await request(path, 'PATCH', { stamp: linked.stamp, active: false }, adminToken);
+    assert.equal(suspend.status, 200, JSON.stringify(suspend.body));
+    assert.equal((await request('/auth/session', 'GET', undefined, workerToken)).status, 401);
+    const mini = await fetch(base + '/api/mini-employee/v1/profile', {
+      headers: { Cookie: 'chunmo_session=' + miniToken, Referer: 'https://servicewechat.com/wx1111111111111111/0/page-frame.html' },
+    });
+    assert.equal(mini.status, 401);
+    assert.equal((await request('/auth/session', 'GET', undefined, peerToken)).status, 200);
+    const workspace = (await request('/workspace', 'GET', undefined, adminToken)).body;
+    assert.equal(workspace.data.people.find((p: { id: string }) => p.id === 'designer').employmentStatus, 'suspended');
+    assert.equal(workspace.data.people.find((p: { id: string }) => p.id === 'external').employmentStatus, undefined);
+    assert.deepEqual(workspace.data.tasks.find((t: { id: string }) => t.id === 'done'), data.tasks[1]);
+    const studio = (await request('/studio-daily', 'GET', undefined, adminToken)).body;
+    assert.equal(studio.version, 2);
+    assert.deepEqual(studio.value.rotation.people, [peer]);
+    assert.equal(studio.value.rotation.currentDate, active);
+    assert.deepEqual(studio.value.rotation.history, [completed]);
+    assert.deepEqual(studio.value.exceptions, [{ date: expired, people: [worker] }, { date: future, people: [peer] }]);
+    assert.deepEqual(studio.value.rules.map((r: { needsAssignment?: boolean }) => r.needsAssignment), [true, true, undefined]);
+    const peersStudio = (await request('/studio-daily', 'GET', undefined, peerToken)).body;
+    assert.deepEqual(peersStudio.value.rules.map((r: { text: string }) => r.text), ['共同任务']);
+    const newTask = { ...task, id: 'bad', name: '旧草稿分配', staffIds: ['designer'], staffAssignment: 'explicit' };
+    assert.equal((await request('/workspace', 'PUT', { revision: workspace.revision,
+      data: { ...workspace.data, tasks: [...workspace.data.tasks, newTask] } }, adminToken)).status, 400);
+    const purchase = { id: 'mention', projectId: project.id, name: '新的采购', taskId: '', due: future, leadDays: 0,
+      status: '待采购', owner: '', notes: '', mentionIds: [worker] };
+    assert.equal((await request('/workspace', 'PUT', { revision: workspace.revision,
+      data: { ...workspace.data, purchases: [purchase] } }, adminToken)).status, 400);
+    assert.equal((await admin.query('SELECT id FROM mention_notification WHERE workspace_id=$1', [w])).rowCount, 0);
+    const reassigned = await request('/workspace', 'PUT', {
+      revision: workspace.revision,
+      data: {
+        ...workspace.data,
+        tasks: workspace.data.tasks.map((item: { id: string }) => item.id === 'open'
+          ? { ...item, staffIds: ['external'], staffAssignment: 'explicit' } : item),
+      },
+    }, adminToken);
+    assert.equal(reassigned.status, 200, JSON.stringify(reassigned.body));
+    assert.equal((await request(path, 'PATCH', { stamp: (await preview()).stamp, active: true }, adminToken)).status, 200);
+    assert.equal((await request('/auth/session', 'GET', undefined, workerToken)).status, 401);
+    assert.deepEqual((await request('/studio-daily', 'GET', undefined, adminToken)).body.value, studio.value);
+    assert.deepEqual((await request('/workspace', 'GET', undefined, adminToken)).body.data.tasks
+      .find((item: { id: string }) => item.id === 'open').staffIds, ['external']);
+    await addSession(worker, 'e5'.repeat(32));
+    assert.equal((await request(path, 'PATCH', { stamp: (await preview()).stamp, active: false, reason: 'departure' }, adminToken)).status, 200);
+    assert.equal((await request('/auth/session', 'GET', undefined, 'e5'.repeat(32))).status, 401);
+    assert.equal((await preview()).status, 'departed');
+    assert.equal((await request(path, 'DELETE', { stamp: (await preview()).stamp }, adminToken)).status, 200);
+    assert.equal((await request(path, 'DELETE', {}, adminToken)).status, 200);
+    assert.equal((await admin.query('SELECT * FROM project_permission WHERE account_id=$1', [worker])).rowCount, 0);
+    assert.equal((await admin.query('SELECT * FROM work_record WHERE workspace_id=$1 AND created_by=$2', [w, worker])).rowCount, 1);
+    const snapshot = (await admin.query('SELECT data FROM workspace_state WHERE workspace_id=$1', [w])).rows[0].data;
+    assert.ok(!JSON.stringify(snapshot.people).includes('employeeAccountId'));
+    assert.ok(!JSON.stringify(snapshot.people).includes('employmentStatus'));
+    assert.deepEqual(snapshot.projects[0].staffIds, ['designer']);
+    assert.deepEqual(snapshot.tasks.find((t: { id: string }) => t.id === 'done'), data.tasks[1]);
+    assert.deepEqual((await admin.query("SELECT action FROM audit_event WHERE workspace_id=$1 AND entity_id=$2 ORDER BY revision",
+      [w, worker])).rows.map((r) => r.action), ['account.person-links', 'account.lifecycle.suspend', 'account.lifecycle.restore',
+        'account.lifecycle.depart', 'account.delete']);
+  });
   await t.test(
     'employee avatar shares both authenticated surfaces; logical deletions revoke access and retain history',
     async () => {

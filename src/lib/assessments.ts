@@ -1,3 +1,4 @@
+import { selectablePerson } from './people';
 import { z } from 'zod';
 import { dateOK, type Data } from './model';
 export const checkStatus = z.enum(['pending', 'yes', 'no']);
@@ -75,7 +76,7 @@ export function assessmentCandidates(data: Data, date: string): AssessmentKey[] 
         .flatMap((t) => t.staffIds ?? []),
     ]);
     for (const p of data.people ?? [])
-      if (ids.has(p.id) && !p.deleted && p.active && p.role === '施工人员')
+      if (ids.has(p.id) && selectablePerson(p) && p.role === '施工人员')
         result.push({ date, personId: p.id, projectId: project.id, tradeId: g.id });
   }
   return result;

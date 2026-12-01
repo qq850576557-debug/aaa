@@ -1,3 +1,4 @@
+import { affectedStaff, availableStaffIds, taskStaffIds } from './lib/people';
 import { StudioDaily } from './components/StudioDaily';
 import { MOBILE_QUERY, mobileRequested } from './mobile/mode';
 import { desktopV1Enabled } from './ui-v1/mode';
@@ -548,6 +549,8 @@ export default function App({ initialUser }: { initialUser?: CloudUser }) {
       kind: 'task',
       anchor,
       value: t ?? {
+        ...(affectedStaff(data, trade.staffIds ?? []).length > 0 &&
+          { staffAssignment: 'explicit', staffIds: [] }),
         id: id(),
         projectId: p.id,
         tradeId: trade.id,
@@ -715,6 +718,7 @@ export default function App({ initialUser }: { initialUser?: CloudUser }) {
       const value = {
         ...edit.value,
         groupId: undefined,
+        staffIds: availableStaffIds(data, edit.value.staffIds),
         id: id(),
         name: `${edit.value.name}（副本）`.slice(0, 100),
       };
@@ -1597,6 +1601,17 @@ export default function App({ initialUser }: { initialUser?: CloudUser }) {
                     />
                   ) : (
                     <>
+                      {!isHistorical(p) && (() => {
+                        const affected = affectedStaff(data, [
+                          ...(p.staffIds ?? []),
+                          ...data.trades.filter((g) => g.projectId === p.id).flatMap((g) => g.staffIds ?? []),
+                          ...data.tasks.filter((t) => t.projectId === p.id && t.status !== '已完成')
+                            .flatMap((t) => taskStaffIds(data, t)),
+                        ]);
+                        return affected.length ? (
+                          <p className="schedule-forecast" role="status">待负责人重新分配 · {affected.join('、')}</p>
+                        ) : null;
+                      })()}
                       {recordSource.error && (
                         <div className="error-banner" role="alert">
                           <span>事项读取或保存失败：{recordSource.error}</span>
@@ -1624,6 +1639,10 @@ export default function App({ initialUser }: { initialUser?: CloudUser }) {
                           onTask={taskEditor}
                           onDeleteTask={(t) => deleteEntity({ kind: 'task', value: t })}
                           onQuickCreate={(g, date) => {
+                            if (affectedStaff(data, g.staffIds ?? []).length > 0) {
+                              taskEditor(undefined, g, date);
+                              return;
+                            }
                             try {
                               changeTask({
                                 id: id(),

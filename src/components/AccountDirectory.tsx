@@ -7,10 +7,11 @@ import { PASSWORD_MAX, PASSWORD_MIN } from '../lib/password';
 import { Avatar } from './Avatar';
 import { MemberCards } from './MemberCards';
 import { Confirm, Modal } from './Modal';
+import { StaffLifecycleDialog } from './StaffLifecycleDialog';
 import { useProjectThemeStyles } from './ProjectThemes';
 import './account-directory.css';
 
-type Staff = MemberCard & { phoneSuffix?: string; bound?: boolean; note?: string };
+type Staff = MemberCard & { phoneSuffix?: string; bound?: boolean; departed?: boolean; note?: string };
 type Project = { id: string; name: string; enabled: boolean };
 type OwnerMember = {
   id: string;
@@ -52,7 +53,7 @@ function More({ name, children }: { name: string; children: ReactNode }) {
 
 type Dialog = { title: string; body: ReactNode };
 type StaffAction =
-  'card' | 'edit' | 'password' | 'status' | 'phone' | 'unlink' | 'permissions' | 'note';
+  'card' | 'edit' | 'password' | 'status' | 'depart' | 'link-person' | 'delete' | 'phone' | 'unlink' | 'permissions' | 'note';
 type OwnerAction = 'grant' | 'revoke' | 'rebind';
 
 export function AccountDirectory({
@@ -83,7 +84,6 @@ export function AccountDirectory({
   const [retire, setRetire] = useState<{
     name: string;
     path: string;
-    owner?: boolean;
     unlink?: boolean;
   }>();
   const [retiring, setRetiring] = useState(false);
@@ -111,7 +111,7 @@ export function AccountDirectory({
       cloudApi<{ cards: MemberCard[] }>('/member-cards'),
       cloudApi<{ accounts: { id: string; note: string }[] }>('/directory'),
       user.owner
-        ? cloudApi<{ accounts: { id: string; phoneSuffix?: string; bound: boolean }[] }>(
+        ? cloudApi<{ accounts: { id: string; phoneSuffix?: string; bound: boolean; departed?: boolean }[] }>(
             '/accounts/wechat',
           ).catch((e) => {
             if (e instanceof CloudError && e.status === 404) return null;
@@ -247,7 +247,7 @@ export function AccountDirectory({
                       <td className={a.bound ? 'directory-positive' : 'directory-muted'}>
                         {staffBindings ? (a.bound ? '已绑定' : '待绑定') : '—'}
                       </td>
-                      <td>{a.active ? '启用' : '已停用'}</td>
+                      <td>{a.active ? '启用' : a.departed ? '已离职' : '已停用'}</td>
                       <td>
                         <More name={a.displayName}>
                           {(user.owner || user.id === a.id) && (
@@ -286,19 +286,21 @@ export function AccountDirectory({
                                   >
                                     重置密码
                                   </button>
+                                  <button onClick={() => setDialog({ staff: a, action: 'link-person' })}>
+                                    关联人员档案
+                                  </button>
                                   <button onClick={() => setDialog({ staff: a, action: 'status' })}>
                                     {a.active ? '停用 / 离职' : '恢复账号'}
                                   </button>
+                                  {!a.active && !a.departed && (
+                                    <button onClick={() => setDialog({ staff: a, action: 'depart' })}>
+                                      办理离职
+                                    </button>
+                                  )}
                                   {staffBindings && (
                                     <button
                                       className="directory-delete"
-                                      onClick={() => {
-                                        setRetireError('');
-                                        setRetire({
-                                          name: a.displayName,
-                                          path: '/accounts/' + encodeURIComponent(a.id),
-                                        });
-                                      }}
+                                      onClick={() => setDialog({ staff: a, action: 'delete' })}
                                     >
                                       删除账号
                                     </button>
@@ -383,7 +385,6 @@ export function AccountDirectory({
                                 setRetire({
                                   name: m.name,
                                   path: '/owner-accounts/' + encodeURIComponent(m.id),
-                                  owner: true,
                                 });
                               }}
                             >
@@ -430,9 +431,7 @@ export function AccountDirectory({
           message={
             retire.unlink
               ? '会话和未使用邀请将失效，原住宅授权保留。'
-              : (retire.owner
-                  ? '该业主的全部住宅授权、会话及邀请将立即失效。'
-                  : '该员工的登录会话、微信绑定及工地权限将立即撤销。') + '历史业务记录保留。'
+              : '该业主的全部住宅授权、会话及邀请将立即失效。历史业务记录保留。'
           }
           error={retireError}
           busy={retiring}
@@ -564,7 +563,11 @@ function StaffEditor({
         name={staff.displayName}
       />
     );
-  const editors: Record<Exclude<StaffAction, 'card' | 'edit' | 'permissions'>, Dialog> = {
+  if (action === 'status' || action === 'depart' || action === 'delete' || action === 'link-person')
+    return <StaffLifecycleDialog url={base} name={staff.displayName}
+      mode={action === 'status' ? (staff.active ? 'suspend' : 'restore') : action}
+      onClose={onClose} onSaved={refresh} />;
+  const editors: Record<Exclude<StaffAction, 'card' | 'edit' | 'permissions' | 'status' | 'depart' | 'delete' | 'link-person'>, Dialog> = {
     password: {
       title: '重置员工密码',
       body: (
@@ -579,23 +582,6 @@ function StaffEditor({
             maxLength={PASSWORD_MAX}
           />
         </label>
-      ),
-    },
-    status: {
-      title: staff.active ? '停用员工账号' : '恢复员工账号',
-      body: staff.active ? (
-        <>
-          <p>停用后立即撤销该员工会话和微信绑定。</p>
-          <label>
-            停用原因
-            <select name="reason">
-              <option value="">普通停用</option>
-              <option value="departure">员工离职</option>
-            </select>
-          </label>
-        </>
-      ) : (
-        <p>恢复后员工可以用密码登录，并重新绑定微信。</p>
       ),
     },
     phone: {
@@ -638,11 +624,6 @@ function StaffEditor({
           await cloudApi(base + '/wechat', 'PUT', { action: 'set-phone', phone: values.phone });
         if (action === 'unlink') await cloudApi(base + '/wechat', 'PUT', { action: 'unlink' });
         if (action === 'password') await cloudApi(base, 'PATCH', { password: values.password });
-        if (action === 'status')
-          await cloudApi(base, 'PATCH', {
-            active: !staff.active,
-            ...(staff.active && values.reason === 'departure' ? { reason: values.reason } : {}),
-          });
         if (action === 'note') await cloudApi(base + '/note', 'PUT', { note: values.note });
         await refresh();
       }}

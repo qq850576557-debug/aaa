@@ -4,6 +4,7 @@ import {
   effectiveActual,
   rotationBetween,
   rotationPreview,
+  removeDutyStaff,
   RotationConflict,
 } from './studio-rotation';
 import { studioDay } from './studio-daily';
@@ -161,4 +162,19 @@ test('reordering keeps the effective current person when still present', () => {
     day,
   );
   expect(rotationPreview(removed, day)[0].person).toBe('第三位');
+});
+
+test('removing the current member fills the same round in roster order and preserves completed records', () => {
+  const day = '2026-11-23';
+  const initial = setup();
+  const round = rotationPreview(initial, day, 1)[0];
+  const rotated = removeDutyStaff(initial, new Set([round.person]), day);
+  expect(rotationPreview(rotated, day, 1)[0]).toMatchObject({
+    person: rotationPreview(initial, day)[1].person,
+    planned: round.planned,
+  });
+  const allRemoved = removeDutyStaff(rotated, new Set(rotated.people), day);
+  expect(rotationPreview(allRemoved, day)).toEqual([]);
+  expect(allRemoved.history).toEqual(initial.history);
+  expect(allRemoved.corrections).toEqual(initial.corrections);
 });

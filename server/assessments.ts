@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { owner, type AuthRequest } from './auth';
 import { transaction } from './db';
-import { ApiError, audit, hash, type Actor } from './store';
+import { ApiError, audit, getState, hash, type Actor } from './store';
 import {
   assessmentEdit,
   assessmentToday,
@@ -15,7 +15,7 @@ import {
   keyOf,
   type Assessment,
 } from '../src/lib/assessments';
-import { parseBackup } from '../src/lib/model';
+import { selectablePerson } from '../src/lib/people';
 async function allowed(c: PoolClient, a: Actor, write = false) {
   // Serializes writes and grant revocation; reads hold a shared authorization lock.
   await c.query(
@@ -192,11 +192,7 @@ export function assessmentRoutes(app: Express) {
             throw new ApiError(409, '重复提交标识冲突');
           return prior.rows[0].result;
         }
-        const state = await c.query(
-          'SELECT data FROM workspace_state WHERE workspace_id=$1 FOR SHARE',
-          [a.workspaceId],
-        );
-        const data = parseBackup(state.rows[0].data);
+        const { data } = await getState(c, a.workspaceId);
         const saved: Assessment[] = [];
         const now = new Date().toISOString();
         for (const edit of body.edits) {
@@ -234,7 +230,7 @@ export function assessmentRoutes(app: Express) {
               if (
                 !data.projects.some((p) => p.id === edit.projectId) ||
                 !data.people?.some(
-                  (p) => p.id === edit.personId && p.role === '施工人员' && p.active && !p.deleted,
+                  (p) => p.id === edit.personId && p.role === '施工人员' && selectablePerson(p),
                 )
               )
                 throw new ApiError(400, '请选择有效工地和在用施工人员');

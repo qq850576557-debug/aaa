@@ -1,3 +1,4 @@
+import { employmentLabels, selectablePerson } from '../lib/people';
 import { duplicatePeople } from '../lib/person-links';
 import { PersonIdentityReview } from './PersonIdentityReview';
 import { useEditorJournal } from '../lib/useEditorJournal';
@@ -181,6 +182,8 @@ export function PeoplePanel({
         const entity = target === 'project' ? project : target.slice(target.indexOf(':') + 1);
         const list = d[key];
         if (!list.some((x) => x.id === entity)) throw Error('所选关联已不存在');
+        const person = d.people?.find((p) => p.id === assigning.id);
+        if (!person || !selectablePerson(person)) throw Error('该人员已无法参与新分配');
         return {
           ...d,
           [key]: list.map((x) =>
@@ -386,7 +389,7 @@ export function PeoplePanel({
                     </span>
                   ))}
                 </div>
-                {!p.active && <small className="person-inactive">暂不参与新分配</small>}
+                {(!p.active || p.employmentStatus) && <small className="person-inactive">{p.employmentStatus ? employmentLabels[p.employmentStatus] : '暂不参与新分配'}</small>}
                 {p.notes && <p>{p.notes}</p>}
                 <details>
                   <summary>内部评价</summary>
@@ -402,7 +405,7 @@ export function PeoplePanel({
                     ))}
                   </ul>
                   <button
-                    disabled={!p.active}
+                    disabled={p.deleted}
                     onClick={() => {
                       setError('');
                       setAssigning(p);
@@ -648,7 +651,7 @@ export function PeoplePanel({
                 <button type="button" onClick={() => setAssigning(null)}>
                   取消
                 </button>
-                <button className="primary" type="submit">
+                <button className="primary" type="submit" disabled={!selectablePerson(people.find((p) => p.id === assigning.id) ?? assigning)}>
                   确认分配
                 </button>
                 <button type="button" onClick={() => setRemoveAssignment(true)}>

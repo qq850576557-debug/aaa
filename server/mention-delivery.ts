@@ -8,7 +8,8 @@ export async function validateMentionAccounts(
 ) {
   if (!ids.length) return;
   const accounts = await c.query(
-    'SELECT id FROM account WHERE workspace_id=$1 AND ($3::boolean=false OR active) AND id=ANY($2::text[])',
+    'SELECT id FROM account WHERE workspace_id=$1 AND ($3::boolean=false OR active) AND id=ANY($2::text[]) ORDER BY id' +
+      (active ? ' FOR SHARE' : ''),
     [a.workspaceId, ids, active],
   );
   if (accounts.rows.length !== ids.length)

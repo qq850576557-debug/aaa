@@ -11,6 +11,7 @@ import { z } from 'zod';
 import { Confirm, Modal, type Anchor } from './Modal';
 import { DateField } from './DateField';
 import { StaffPicker } from './StaffPicker';
+import { affectedStaff } from '../lib/people';
 import { ColorControls } from './ColorPopover';
 import { MentionPicker } from './MentionPicker';
 import { defaultTradeColor, resolvedTradeColor } from '../lib/trade-colors';
@@ -284,7 +285,7 @@ export function Editor({
     manager: edit.kind === 'project' ? String(v.manager ?? '') : '',
     designer: '',
   }) as Personnel;
-  const peopleFields = ['task', 'trade'].includes(edit.kind) && (
+  const peopleFields = ['project', 'task', 'trade'].includes(edit.kind) && (
     <StaffPicker
       data={data}
       workersOnly={edit.kind === 'trade'}
@@ -292,6 +293,10 @@ export function Editor({
       onChange={(ids) => change('staffIds', ids)}
     />
   );
+  const inheritedAffected = edit.kind === 'task' &&
+    (v.staffAssignment === 'inherit' || v.staffIds === undefined)
+      ? affectedStaff(data, data.trades.find((t) => t.id === v.tradeId)?.staffIds ?? [])
+      : [];
   const kind = edit.kind;
   const isNew = !collection.some(({ id }) => id === v.id);
   const schemas = {
@@ -626,7 +631,13 @@ export function Editor({
                   跟随工种当前人员（取消后独立分配）
                 </label>
               )}
-              {kind !== 'trade' && peopleFields}
+              {inheritedAffected.length > 0 && (
+                <p className="span2" role="status">跟随的工种有人员待重新分配：{inheritedAffected.join('、')}</p>
+              )}
+              {kind !== 'trade' && (kind === 'project' ?
+                <details className="span2" open={(v.staffIds as string[] | undefined)?.length ? true : undefined}>
+                  <summary>项目人员分配</summary>{peopleFields}
+                </details> : peopleFields)}
             </div>
             {saveProjectDesign && (
               <>

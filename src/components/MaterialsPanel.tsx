@@ -1,3 +1,4 @@
+import { selectablePerson, employmentLabels } from '../lib/people';
 import { ProjectContext } from './ProjectContext';
 import { transferSuggestions } from '../lib/material-recommendations';
 import { TransferPanel } from './TransferPanel';
@@ -1475,10 +1476,10 @@ export function MaterialsPanel({
                 }
               >
                 {data.people
-                  ?.filter((p) => !p.deleted)
+                  ?.filter((p) => selectablePerson(p) || String(v.staffIds).split(',').includes(p.id))
                   .map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.name}
+                    <option key={p.id} value={p.id} disabled={!selectablePerson(p)}>
+                      {p.name}{p.employmentStatus ? '（' + employmentLabels[p.employmentStatus] + '）' : ''}
                     </option>
                   ))}
               </select>

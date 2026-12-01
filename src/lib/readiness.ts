@@ -1,3 +1,4 @@
+import { employmentLabels, selectablePerson, taskStaffIds } from './people';
 import { dateOK, distance, isHistorical, today, type Data, type Project } from './model';
 // A schedule is a forecast, never evidence of actual completion.
 export function scheduleForecast(data: Data, project: Project) {
@@ -75,7 +76,7 @@ export function staffWork(data: Data, personId: string, now = today()) {
 
 export function staffConflicts(data: Data) {
   return (data.people ?? [])
-    .filter((p) => p.active && !p.deleted && data.people!.filter((x) => x.id === p.id).length === 1)
+    .filter((p) => selectablePerson(p) && data.people!.filter((x) => x.id === p.id).length === 1)
     .flatMap((person) => {
       const tasks = staffWork(data, person.id)
         .filter((w) => !isHistorical(w.project) && w.project.status !== '暂停')
@@ -127,6 +128,21 @@ export function staffAssignmentIssues(data: Data) {
     }));
   return [
     ...ambiguous,
+    ...[...data.projects, ...data.trades, ...data.tasks].flatMap((source) => {
+      const project =
+        'projectId' in source ? data.projects.find((p) => p.id === source.projectId) : source;
+      if (!project || isHistorical(project) || ('tradeId' in source && source.status === '已完成'))
+        return [];
+      const ids = 'tradeId' in source ? taskStaffIds(data, source) : (source.staffIds ?? []);
+      return people
+        .filter((p) => p.employmentStatus && ids.includes(p.id))
+        .map((p) => ({
+          sourceId: source.id,
+          sourceName: source.name,
+          personId: p.id,
+          reason: p.name + ' · ' + employmentLabels[p.employmentStatus!] + '，待负责人重新分配',
+        }));
+    }),
     ...[...data.projects, ...data.trades, ...data.tasks].flatMap((source) =>
       (source.staffIds ?? []).flatMap((id) => {
         const matches = people.filter((p) => p.id === id);

@@ -496,6 +496,9 @@ export function useCloudWorkspace(enabled: boolean, initialUser?: CloudUser) {
         events.addEventListener('presence', () =>
           window.dispatchEvent(new Event('chunmo-presence')),
         );
+        events.addEventListener('studio-daily', () =>
+          window.dispatchEvent(new Event('chunmo-studio-daily-changed')),
+        );
         events.addEventListener('records', () =>
           window.dispatchEvent(new Event('chunmo-records-changed')),
         );

@@ -20,7 +20,10 @@ import {
   type PurchaseStatus,
   rawPurchaseDue,
   type Data,
+  isHistorical,
 } from '../src/lib/model';
+import { primaryPerson } from '../src/lib/person-links';
+import { selectablePerson, taskStaffIds } from '../src/lib/people';
 import {
   emptyHistory,
   recordChanges,
@@ -51,6 +54,40 @@ export type Actor = {
   cardAvatarVersion?: string | null;
   auditDevice?: AuditDevice;
 };
+// The explicit link is an immutable account audit record. Older workspace snapshots
+// and historical restore inputs never control account identity or employment status.
+export const departedAccount = `COALESCE((
+  SELECT e.action='account.lifecycle.depart' OR COALESCE(e.after_value->>'reason'='departure',false)
+  FROM audit_event e WHERE e.workspace_id=a.workspace_id AND e.entity_type='account' AND e.entity_id=a.id
+  AND (e.action IN ('account.lifecycle.depart','account.lifecycle.suspend','account.lifecycle.restore')
+    OR (e.action='account.update' AND e.changed_fields ? 'active'))
+  ORDER BY e.revision DESC NULLS LAST,e.created_at DESC,e.id DESC LIMIT 1
+),false)`;
+type Person = NonNullable<Data['people']>[number];
+
+async function employeePeople(c: Db, workspace: string, people: Person[]) {
+  if (!people.length) return people;
+  const links = await c.query<{ person_id: string; account_id: string; status: Person['employmentStatus'] }>(`
+    SELECT link.person_id,a.id AS account_id,
+      CASE WHEN to_jsonb(a)->>'deleted_at' IS NOT NULL THEN 'deleted'
+           WHEN a.active THEN NULL WHEN ${departedAccount} THEN 'departed' ELSE 'suspended' END AS status
+    FROM audit_event e JOIN account a ON a.workspace_id=e.workspace_id AND a.id=e.entity_id
+    CROSS JOIN LATERAL jsonb_array_elements_text(e.after_value->'people') AS link(person_id)
+    WHERE e.workspace_id=$1 AND e.entity_type='account' AND e.action='account.person-links' AND a.role='employee'`, [workspace]);
+  if (!links.rowCount) return people;
+  const byPerson = new Map(links.rows.map((link) => [link.person_id, link]));
+  return people.map((p) => {
+    const link = byPerson.get(p.id);
+    const status = link?.status ?? (p.identityLink ? byPerson.get(primaryPerson(people, p.id))?.status : undefined);
+    return link || status ? { ...p, employeeAccountId: link?.account_id, employmentStatus: status ?? undefined } : p;
+  });
+}
+
+function withoutEmployeeMetadata(data: Data): Data {
+  if (!data.people?.some((p) => p.employeeAccountId || p.employmentStatus)) return data;
+  return { ...data, people: data.people.map(({ employeeAccountId: _account, employmentStatus: _status, ...person }) => person) };
+}
+
 // Reuse validation work only after reading and hashing the actual current DB row.
 // Never cache authority or skip the live read/CAS. Clone on return so callers cannot
 // mutate a shared baseline. Keep at most 8 MiB of serialized business snapshots.
@@ -87,9 +124,11 @@ export async function getState(c: Db, workspaceId: string, lock = 'SHARE') {
       validatedBytes += cached.bytes;
     }
   }
+  const data = structuredClone(cached.data);
+  if (data.people) data.people = await employeePeople(c, workspaceId, data.people);
   return {
     revision: Number(row.revision),
-    data: structuredClone(cached.data),
+    data,
     history: retainHistory(structuredClone(cached.history)),
   };
 }
@@ -362,7 +401,41 @@ export async function commit(
         '该历史版本与现有人员、工序或任务关联不兼容；未恢复、未覆盖任何数据，请核对相关记录',
       );
     }
-  } else d = prepareWorkspace(opts?.deadlineChange ? prior.data : input);
+  } else d = prepareWorkspace(opts?.deadlineChange ? prior.data : withoutEmployeeMetadata(input));
+  const previousPeople = new Map((prior.data.people ?? []).map((p) => [p.id, p]));
+  if (d.people) {
+    const retainedPeople = new Set(d.people.map((p) => p.id));
+    if ([...previousPeople.values()].some((p) => p.employeeAccountId && !retainedPeople.has(p.id)))
+      throw new ApiError(409, '员工关联档案必须保留，请先核对人员档案差异');
+    d = { ...d, people: d.people.map((p) => {
+      const previous = previousPeople.get(p.id);
+      return { ...p, employeeAccountId: previous?.employeeAccountId, employmentStatus: previous?.employmentStatus,
+        ...(previous?.employeeAccountId && { identityLink: previous.identityLink }) };
+    }) };
+  } else if ([...previousPeople.values()].some((p) => p.employeeAccountId)) {
+    throw new ApiError(409, '员工关联档案必须保留，请先核对人员档案差异');
+  }
+  {
+    const people = new Map((d.people ?? []).map((p) => [p.id, p]));
+    const liveProjects = new Set(d.projects.filter((p) => !isHistorical(p)).map((p) => p.id));
+    const check = (next: string[], before: string[]) => {
+      if (next.some((id) => {
+        const person = people.get(id);
+        return !before.includes(id) && person && !selectablePerson(person);
+      })) throw new ApiError(400, '新增工作安排只能选择可参与分配的人员。请重新选择。');
+    };
+    for (const list of ['projects', 'trades', 'tasks'] as const) {
+      const previous = new Map(prior.data[list].map((x) => [x.id, x]));
+      for (const item of d[list]) {
+        if (!liveProjects.has('projectId' in item ? item.projectId : item.id)) continue;
+        if ('tradeId' in item && item.status === '已完成') continue;
+        const original = previous.get(item.id);
+        check(item.staffIds ?? [], original?.staffIds ?? []);
+        if ('tradeId' in item)
+          check(taskStaffIds(d, item), original && 'tradeId' in original ? taskStaffIds(prior.data, original) : []);
+      }
+    }
+  }
   if (opts?.deadlineChange) {
     if (!a.owner) throw new ApiError(403, '采购期限变更仅限负责人');
     const x = opts.deadlineChange;
@@ -459,8 +532,8 @@ export async function commit(
     }
   }
   const result = recordChanges(
-    prior.data,
-    d,
+    withoutEmployeeMetadata(prior.data),
+    withoutEmployeeMetadata(d),
     h,
     Date.now(),
     restore ? { scope: restore.scope, source: restore.id } : undefined,
@@ -562,7 +635,8 @@ export async function commit(
       throw error;
     }
   }
-  await graph(c, a.workspaceId, result.data, prior.data);
+  const priorData = withoutEmployeeMetadata(prior.data);
+  await graph(c, a.workspaceId, result.data, priorData);
   await c.query('UPDATE workspace_state SET revision=$2,data=$3,history=$4 WHERE workspace_id=$1', [
     a.workspaceId,
     revision,
@@ -572,7 +646,7 @@ export async function commit(
   const auditKey = process.env.PRIVATE_DATA_KEY;
   if (!auditKey || !/^[a-f0-9]{64}$/i.test(auditKey))
     throw new ApiError(500, '审计配置无效，未保存修改');
-  for (const change of businessAuditChanges(prior.data, result.data, auditKey))
+  for (const change of businessAuditChanges(priorData, result.data, auditKey))
     await audit(c, a, 'business.' + change.operation, revision, change);
   await audit(
     c,
@@ -589,9 +663,17 @@ export async function commit(
   await c.query("SELECT pg_notify('chunmo_updates',$1)", [
     JSON.stringify({ workspaceId: a.workspaceId, revision }),
   ]);
-  return { ...result, revision };
+  const people = result.data.people?.map((p) => {
+    const previous = previousPeople.get(p.id);
+    return previous && (previous.employeeAccountId || previous.employmentStatus)
+      ? { ...p, employeeAccountId: previous.employeeAccountId, employmentStatus: previous.employmentStatus }
+      : p;
+  });
+  return { ...result, data: people ? { ...result.data, people } : result.data, revision };
 }
 export function mergeImport(base: Data, incoming: Data): Data {
+  base = withoutEmployeeMetadata(base);
+  incoming = withoutEmployeeMetadata(incoming);
   const merged = { ...base };
   for (const key of [
     'projects',
