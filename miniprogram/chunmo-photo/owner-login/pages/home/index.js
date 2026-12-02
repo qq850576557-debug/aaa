@@ -32,7 +32,6 @@ Page(
       refreshingTab: '',
       reminderGuide: null,
       reminderGuideBusy: false,
-      reminderGuideDone: false,
       reminderGuideFeedback: '',
     },
     onLoad() {
@@ -88,7 +87,6 @@ Page(
         this.setData({
           reminderGuide: { templateId: status.templateId, mock: status.mode === 'mock', testable: status.testable === true },
           reminderGuideBusy: false,
-          reminderGuideDone: false,
           reminderGuideFeedback: '',
         });
       } catch {
@@ -100,35 +98,21 @@ Page(
     canOfferReminderGuide() {
       return !this.unloaded && this.shown && this.data.ready && this.data.activeTab === 'home' && store.remindersEnabled();
     },
-    dismissReminderGuide() {
+    declineReminder() {
       if (!this.data.reminderGuideBusy) this.setData({ reminderGuide: null });
     },
-    blockReminderScroll() {},
-    async enableReminderGuide() {
-      const { reminderGuide: guide, reminderGuideBusy, reminderGuideDone } = this.data;
+    holdReminderSheet() {},
+    async allowReminder() {
+      const { reminderGuide: guide, reminderGuideBusy } = this.data;
       const owner = this.reminderGuideOwner;
       const current = () => !this.unloaded && store.remindersEnabled() && owner === store.ownerIdentity()?.id;
-      if (!guide || reminderGuideBusy || reminderGuideDone || !current()) return;
+      if (!guide || reminderGuideBusy || !current()) return;
       this.setData({ reminderGuideBusy: true, reminderGuideFeedback: '' });
       try {
-        if (!guide.mock) await subscription.requestConsent(guide.templateId);
+        const grant = await subscription.subscribe(owner, guide);
         if (!current()) return;
-        await subscription.record(owner, guide.templateId);
-        if (!current()) return;
-        if (!guide.testable) {
-          this.setData({ reminderGuide: null });
-          wx.showToast({ title: '已开启一次采购提醒', icon: 'none' });
-          return;
-        }
-        this.setData({ reminderGuideFeedback: '正在检查采购事项…' });
-        let feedback;
-        try {
-          const { result } = await ownerSession.testReminder();
-          feedback = subscription.testFeedback(result, guide.mock);
-        } catch (error) {
-          feedback = `授权已登记。测试检查未完成。${error.message || '可从「我的 → 采购提醒」再检查。'}`;
-        }
-        if (current()) this.setData({ reminderGuideDone: true, reminderGuideFeedback: feedback });
+        this.setData({ reminderGuide: null });
+        subscription.announce(grant);
       } catch (error) {
         if (current()) this.setData({ reminderGuideFeedback: error.message || '授权请求失败，请稍后重试' });
       } finally {

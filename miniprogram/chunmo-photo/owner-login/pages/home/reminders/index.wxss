@@ -1,22 +1,22 @@
 @import '../../../portal.wxss';
-.reminder-card {
+@import '../../../reminder-sheet.wxss';
+.reminder-status {
   display: flex;
-  flex-direction: column;
-  gap: 22rpx;
-  padding: 32rpx;
-  line-height: 1.55;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 76px;
+  padding: 16px 20px;
+  color: #58685d;
+  font-size: 16px;
 }
-.reminder-quota {
-  color: #59695f;
-}
-.portal .reminder-cta {
-  width: 100%;
-  border-radius: 48rpx;
-  background: #244e42;
-  color: #fff;
-  font-size: 28rpx;
-}
-.portal .reminder-cta--secondary {
+.reminder-subscribed { color: #244e42; font-weight: 650; }
+.portal .reminder-open {
+  min-width: 88px;
+  min-height: 44px;
+  margin: 0;
+  padding: 8px 16px;
+  border-radius: 24px;
+  font-size: 14px;
   background: #edf1e8;
   color: #244e42;
 }

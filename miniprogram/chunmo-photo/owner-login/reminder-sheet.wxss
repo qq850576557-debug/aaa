@@ -1,0 +1,36 @@
+.reminder-sheet-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 45;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  background: rgba(36, 54, 44, .25);
+}
+.reminder-sheet {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+  max-width: 520px;
+  padding: 22px 24px calc(18px + env(safe-area-inset-bottom, 0px));
+  border-radius: 24px 24px 0 0;
+  background: #fbfaf7;
+  color: #294537;
+}
+.reminder-sheet-heading { font-size: 18px; font-weight: 650; line-height: 1.4; }
+.reminder-sheet-copy { color: #58685d; font-size: 14px; line-height: 1.5; }
+.reminder-sheet-actions { display: flex; gap: 10px; margin-top: 8px; }
+.reminder-sheet .reminder-sheet-actions button {
+  flex: 1;
+  min-width: 0;
+  min-height: 44px;
+  margin: 0;
+  padding: 8px 4px;
+  border: 0;
+  border-radius: 24px;
+  font-size: 14px;
+  line-height: 1.4;
+}
+.reminder-sheet .reminder-sheet-decline { color: #294537; background: #edf1e8; }
+.reminder-sheet .reminder-sheet-allow { color: #fff; background: #244e42; }

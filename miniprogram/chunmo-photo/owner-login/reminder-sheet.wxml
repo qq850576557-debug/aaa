@@ -1,0 +1,13 @@
+<template name="reminder-sheet">
+  <view class="reminder-sheet-mask" catchtouchmove="holdReminderSheet">
+    <view class="reminder-sheet" aria-role="dialog" aria-label="采购提醒">
+      <text class="reminder-sheet-heading">采购提醒</text>
+      <text class="reminder-sheet-copy">允许后，可收到一条微信采购提醒。</text>
+      <spring-notice wx:if="{{feedback}}" text="{{feedback}}" />
+      <view class="reminder-sheet-actions">
+        <button class="reminder-sheet-decline" bindtap="declineReminder" disabled="{{busy}}">不订阅</button>
+        <button class="reminder-sheet-allow" bindtap="allowReminder" disabled="{{busy}}">允许</button>
+      </view>
+    </view>
+  </view>
+</template>

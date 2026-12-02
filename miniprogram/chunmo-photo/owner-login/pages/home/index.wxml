@@ -1,5 +1,6 @@
 <import src="../../ui-tuning.wxml" />
 <import src="../../portal.wxml" />
+<import src="../../reminder-sheet.wxml" />
 
 <template name="home-icon">
   <image class="{{iconClass}}" src="/owner-login/assets/home-v1/{{icon}}.svg" mode="aspectFit" aria-hidden="{{true}}" />
@@ -86,15 +87,4 @@
     bindexpired="expired" bindrevalidate="revalidate" />
 </scroll-view>
 <owner-nav wx:if="{{ready}}" active="{{activeTab}}" bindchange="changeTab" />
-<view wx:if="{{ready && reminderGuide && activeTab === 'home'}}" class="reminder-guide-mask" catchtouchmove="blockReminderScroll">
-  <view class="reminder-guide-panel" aria-role="dialog" aria-label="开启采购提醒">
-    <text class="reminder-guide-title">开启采购提醒？</text>
-    <text class="reminder-guide-copy">{{reminderGuide.mock ? '当前为模拟测试，结果显示在此页。' : '授权一次，可在微信「服务通知」收到一条采购提醒。'}}</text>
-    <spring-notice wx:if="{{reminderGuideFeedback}}" text="{{reminderGuideFeedback}}" />
-    <view class="reminder-guide-actions">
-      <button wx:if="{{!reminderGuideDone}}" class="reminder-guide-later" bindtap="dismissReminderGuide" disabled="{{reminderGuideBusy}}">稍后再说</button>
-      <button wx:if="{{!reminderGuideDone}}" class="reminder-guide-primary" bindtap="enableReminderGuide" disabled="{{reminderGuideBusy}}">开启提醒</button>
-      <button wx:else class="reminder-guide-primary" bindtap="dismissReminderGuide" disabled="{{reminderGuideBusy}}">完成</button>
-    </view>
-  </view>
-</view>
+<template wx:if="{{ready && reminderGuide && activeTab === 'home'}}" is="reminder-sheet" data="{{busy: reminderGuideBusy, feedback: reminderGuideFeedback}}" />

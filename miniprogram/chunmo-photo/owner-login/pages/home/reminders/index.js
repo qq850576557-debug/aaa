@@ -12,81 +12,61 @@ Page({
     feedback: '',
     busy: false,
     templateId: '',
-    quota: 0,
+    subscribed: false,
+    sheetOpen: false,
     mock: false,
     testable: false,
   },
   onLoad() {
-    if (!store.open(this)) return;
+    store.open(this);
+  },
+  onShow() {
+    if (!this.data.ready || this.data.busy || this.reading) return;
     return this.reload();
   },
   async reload() {
+    this.reading = true;
     this.setData({ loading: true, error: '' });
+    const owner = store.ownerIdentity()?.id;
     try {
       const status = await ownerSession.reminderStatus();
+      if (owner !== store.ownerIdentity()?.id) return;
       this.setData({
         templateId: status.enabled ? status.templateId : '',
-        quota: status.quota ?? 0,
+        subscribed: status.enabled && status.quota > 0,
         mock: status.enabled && status.mode === 'mock',
         testable: status.enabled && status.testable === true,
-        error: status.enabled ? '' : '采购订阅提醒暂未开放',
+        sheetOpen: this.data.sheetOpen && status.enabled && !(status.quota > 0),
+        error: status.enabled ? '' : '采购提醒暂未开放',
       });
     } catch (error) {
-      this.setData({ error: error.message, templateId: '', testable: false });
+      this.setData({ error: error.message, templateId: '', sheetOpen: false });
     } finally {
+      this.reading = false;
       this.setData({ loading: false });
     }
   },
-  async subscribe() {
-    const templateId = this.data.templateId;
-    if (!templateId || this.data.busy || this.data.mock) return;
+  openReminder() {
+    if (this.data.templateId && !this.data.subscribed && !this.data.busy)
+      this.setData({ sheetOpen: true, feedback: '' });
+  },
+  declineReminder() {
+    if (!this.data.busy) this.setData({ sheetOpen: false });
+  },
+  holdReminderSheet() {},
+  async allowReminder() {
+    const { templateId, subscribed, busy, sheetOpen, mock, testable } = this.data;
     const owner = store.ownerIdentity()?.id;
+    if (!owner || !sheetOpen || !templateId || subscribed || busy) return;
     this.setData({ busy: true, feedback: '' });
     try {
-      await subscription.requestConsent(templateId);
-      await this.record(owner, templateId);
-    } catch (error) {
-      this.setData({ feedback: error.message || '授权请求失败，请稍后重试' });
-    } finally {
-      this.setData({ busy: false });
-    }
-  },
-  async simulate() {
-    if (!this.data.mock || !this.data.templateId || this.data.busy) return;
-    this.setData({ busy: true, feedback: '' });
-    try {
-      await this.record(store.ownerIdentity()?.id, this.data.templateId);
-    } catch (error) {
-      this.setData({ feedback: error.message || '模拟授权失败' });
-    } finally {
-      this.setData({ busy: false });
-    }
-  },
-  async record(owner, templateId) {
-    const result = await subscription.record(owner, templateId);
-    this.setData({
-      quota: result.quota,
-      feedback: this.data.mock ? '已登记一次模拟提醒' : '已登记一次采购提醒',
-    });
-    if (this.data.testable) await this.checkNow(owner);
-  },
-  async checkNow(owner) {
-    if (!owner || owner !== store.ownerIdentity()?.id) return;
-    this.setData({ feedback: '正在检查采购事项…' });
-    try {
-      const { quota, result } = await ownerSession.testReminder();
-      if (owner === store.ownerIdentity()?.id)
-        this.setData({ quota, feedback: subscription.testFeedback(result, this.data.mock) });
+      const grant = await subscription.subscribe(owner, { templateId, mock, testable });
+      if (owner !== store.ownerIdentity()?.id) return;
+      this.setData({ sheetOpen: false, subscribed: grant?.quota > 0 });
+      subscription.announce(grant);
     } catch (error) {
       if (owner === store.ownerIdentity()?.id)
-        this.setData({ feedback: `测试检查未完成。${error.message || '请稍后再试。'}` });
-    }
-  },
-  async testReminder() {
-    if (!this.data.testable || this.data.busy) return;
-    this.setData({ busy: true });
-    try {
-      await this.checkNow(store.ownerIdentity()?.id);
+        this.setData({ feedback: error.message || '授权失败，请稍后重试' });
     } finally {
       this.setData({ busy: false });
     }

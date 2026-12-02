@@ -19,6 +19,7 @@ v21=0
 v21_shine=0
 v21_purchases=0
 employee_lifecycle=0
+owner_reminders=0
 expected_args=2
 v21_pc=0
 v21_pc_label=0
@@ -92,6 +93,16 @@ case $mode in
     previous=${3:-}
     mode=${mode%-v21-purchases}
     ;;
+  --deploy-owner-reminders|--rollback-owner-reminders)
+    v21=1
+    v21_pc=1
+    v21_pc_label=1
+    v21_purchases=1
+    owner_018=1
+    owner_reminders=1
+    previous=962704cebc1f7b2a7ce4487bb0aa50b68f8f2995
+    mode=${mode%-owner-reminders}
+    ;;
 esac
 phase=host
 promoted=0
@@ -122,6 +133,21 @@ if [[ $employee_lifecycle == 1 ]]; then
     fail '无法读取候选依赖锁定文件。'
   [[ ${lock_digest%% *} == c35e467a2210d5b97988fe649f4e464dcfdee82fbad39a73219ba7e56cd98891 ]] ||
     fail '候选依赖锁定文件与审计修复版本不符。'
+elif [[ $owner_reminders == 1 ]]; then
+  git -C "$repo" merge-base --is-ancestor 3fe7b30ff19781986608acfea07690c3610f0461 "$commit" ||
+    fail '候选缺少已验收的订阅提醒版本。'
+  git -C "$repo" diff --quiet "$previous" "$commit" -- . \
+    ':(exclude)deploy/owner-release/deploy.sh' ':(exclude)deploy/owner-release/runtime-v21.py' \
+    ':(exclude)deploy/owner-release/prepare-024.py' ':(exclude)deploy/owner-release/publish-reminders-package.py' \
+    ':(exclude)deploy/owner-release/v21-privacy.txt' ':(exclude)deploy/owner-test/smoke.py' \
+    ':(exclude)deploy/owner-test/upgrade-purchases.sh' ':(exclude)docs/owner-purchase-reminders.md' \
+    ':(exclude)miniprogram/chunmo-photo/app.json' ':(exclude)miniprogram/chunmo-photo/owner-login/**' \
+    ':(exclude)miniprogram/chunmo-photo/tests/owner-purchase-reminders.test.cjs' \
+    ':(exclude)server/app.ts' ':(exclude)server/index.ts' ':(exclude)server/owner-portal.test.ts' \
+    ':(exclude)server/owner-portal.ts' ':(exclude)server/owner-purchase.ts' ':(exclude)server/owner-wechat.ts' \
+    ':(exclude)server/owner-reminder*.ts' ':(exclude)server/proposed/024_owner_purchase_reminders.sql' \
+    ':(exclude)src/components/OwnerPurchaseControls.tsx' ':(exclude)src/components/owner-purchase.css' \
+    ':(exclude)src/lib/owner-purchases.ts' || fail '候选包含采购订阅提醒范围之外的改动。'
 elif [[ $v21_purchases == 1 ]]; then
   [[ $commit == ec8583960b643cc635497b94ce2fa16bcaab9e30 &&
     ( $previous == d30b08ac143f15d88a35909ddb0111caf79e43bb ||
@@ -208,8 +234,9 @@ PY
 }
 
 health() {
-  local sha=$1 expected_index actual_index owner_status pid endpoint asset expected_asset actual_asset expect_new=0
+  local sha=$1 expected_index actual_index owner_status pid endpoint asset expected_asset actual_asset expect_new=0 reminder=off
   if [[ $v21 == 1 && ( $sha == "$commit" || $v21_pc == 1 ) ]]; then expect_new=1; fi
+  if [[ $owner_reminders == 1 && $sha == "$commit" ]]; then reminder=live; fi
   for unit in "${units[@]}"; do systemctl is-active --quiet "$unit" || return 1; done
   site -f https://chmsj.cn/api/health | python3 -I -B -c '
 import json, sys
@@ -217,7 +244,10 @@ data = json.load(sys.stdin)
 caps = data.get("capabilities", {})
 assert (data.get("ok"), data.get("release"), data.get("environment")) == (True, sys.argv[1], "production")
 assert caps.get("studioDaily") is True and (caps.get("ownerPurchases") is True) == (sys.argv[2] == "1")
-' "$sha" "$owner_enabled" || return 1
+if sys.argv[3] == "1":
+    assert caps.get("ownerPurchaseReminders", "off") == sys.argv[4]
+    assert "ownerPurchaseReminderInstantTest" not in caps
+' "$sha" "$owner_enabled" "$owner_reminders" "$reminder" || return 1
   expected_index=$(sha256sum "$base/releases/$sha/dist/index.html") || return 1
   actual_index=$(site -f https://chmsj.cn/ | sha256sum) || return 1
   [[ ${actual_index%% *} == "${expected_index%% *}" ]] || return 1
@@ -257,7 +287,7 @@ PY
     done
   fi
   if [[ $v21_pc == 1 ]]; then
-    [[ $(sha256sum "$conf/runtime.env") == "$runtime_digest" ]] || return 1
+    [[ $owner_reminders == 1 || $(sha256sum "$conf/runtime.env") == "$runtime_digest" ]] || return 1
     for endpoint in /api/accounts/wechat /api/owner-accounts /api/projects/release-probe/owner-design \
       /api/mini-owner/v1/projects/release-probe/design; do
       [[ $(site -o /dev/null -w '%{http_code}' "https://chmsj.cn$endpoint") == 401 ]] || return 1
@@ -280,6 +310,9 @@ PY
     [[ $(site -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' --data '{}' \
       https://chmsj.cn/api/mini-owner/v1/projects/release-probe/purchases/release-probe/feedback) == 401 ]] ||
       return 1
+  fi
+  if [[ $reminder == live ]]; then
+    [[ $(site -o /dev/null -w '%{http_code}' https://chmsj.cn/api/mini-owner/v1/purchase-reminders) == 401 ]] || return 1
   fi
 }
 
@@ -316,7 +349,11 @@ restore_app() {
     if [[ $mode == --rollback ]]; then undo=${CHUNMO_EMPLOYEE_UNDO_STAMP:-}; fi
     employee_ops employee-stock-rollback "$undo" || return 1
   fi
-  if [[ $v21 == 1 && $v21_pc == 0 ]]; then runtime_v21 --restore || return 1; fi
+  if [[ $owner_reminders == 1 ]]; then
+    runtime_v21 --restore-reminders || return 1
+  elif [[ $v21 == 1 && $v21_pc == 0 ]]; then
+    runtime_v21 --restore || return 1
+  fi
   select_release "$old" || return 1
   if [[ $v21_pc == 1 ]]; then systemctl reset-failed chunmo-staging-api || return 1; fi
   systemctl restart chunmo-staging-api || return 1
@@ -353,7 +390,9 @@ if [[ $mode == --rollback ]]; then
   phase=rollback
   [[ $active == "$old" || $active == "$new" ]] || fail '当前版本与本次发布不匹配。'
   if [[ $active == "$old" ]]; then
-    if [[ $v21 == 1 && $v21_pc == 0 && -d $conf/release-v21-$commit ]]; then
+    if [[ $owner_reminders == 1 && -d $conf/release-reminders-$commit ]]; then
+      runtime_v21 --restore-reminders
+    elif [[ $v21 == 1 && $v21_pc == 0 && -d $conf/release-v21-$commit ]]; then
       runtime_v21 --restore
     fi
     if ! health "$previous"; then restore_app; fi
@@ -375,7 +414,10 @@ if [[ $employee_lifecycle == 0 ]]; then
   git -C "$repo" diff --quiet "$previous" "$commit" -- package-lock.json ||
     fail '依赖锁定文件已变化。'
 fi
-if [[ $employee_lifecycle == 1 ]]; then
+if [[ $owner_reminders == 1 ]]; then
+  git -C "$repo" diff --quiet "$previous" "$commit" -- server/proposed \
+    ':(exclude)server/proposed/024_owner_purchase_reminders.sql' || fail '仅允许新增正式 024 采购提醒迁移。'
+elif [[ $employee_lifecycle == 1 ]]; then
   git -C "$repo" diff --quiet "$previous" "$commit" -- server/proposed miniprogram ||
     fail '员工发布包含数据库迁移文件或小程序源码变更。'
 elif [[ $v21_purchases == 1 ]]; then
@@ -500,6 +542,12 @@ check_023() {
   printf 'PASS 019–021 正式基线通过，022/023 状态 %s。\n' "$db_state"
 }
 
+check_024() {
+  db_state=$(sql <<< "$migration_check") || fail '正式 019–023 基线或 024 提醒结构校验失败。'
+  [[ $db_state == pending || $db_state == ready ]] || fail '无法识别正式 024 状态。'
+  printf 'PASS 019–023 正式基线通过，024 状态 %s。\n' "$db_state"
+}
+
 backup_and_rehearse_018() {
   local output archive
   output=$(cd "$old" && "$NODE_BIN" dist-deploy/ops.mjs backup "$conf" "$backups" "$PG_DUMP_BIN")
@@ -574,7 +622,10 @@ if [[ $owner_018 == 1 ]]; then
     runtime_v21 --verify
     sql_source=$(mktemp -d /tmp/chunmo-v21-sql.XXXXXXXX)
     git -C "$repo" archive "$commit" server/proposed deploy/native/approved-migrations.json | tar -xf - -C "$sql_source"
-    if [[ $v21_purchases == 1 ]]; then
+    if [[ $owner_reminders == 1 ]]; then
+      migration_check=$(python3 -I -B "$launch_dir/prepare-024.py" --check "$sql_source")
+      check_024
+    elif [[ $v21_purchases == 1 ]]; then
       migration_check=$(python3 -I -B "$launch_dir/prepare-023.py" --check "$sql_source")
       check_023
       [[ $employee_lifecycle == 0 || $db_state == ready ]] || fail '员工发布需要现场已完成 022/023。'
@@ -591,7 +642,7 @@ if [[ $owner_018 == 1 ]]; then
     check_018
     [[ $mini_monthly == 0 || $db_state == ready ]] || fail '正式库需要已部署的 018'
   fi
-  if [[ $employee_lifecycle == 1 || $v21_pc_label == 0 || ( $v21_purchases == 1 && $db_state == pending ) ]]; then
+  if [[ $owner_reminders == 1 || $employee_lifecycle == 1 || $v21_pc_label == 0 || ( $v21_purchases == 1 && $db_state == pending ) ]]; then
     pg_data=$(sql -Atc 'SHOW data_directory')
     db_bytes=$(sql -Atc 'SELECT pg_database_size(current_database())')
     python3 -I -B - "$backups" "$pg_data" "$db_bytes" <<'PY'
@@ -683,7 +734,19 @@ fi
 
 phase=database
 health "$previous" || fail '构建期间正式站状态发生变化。'
-if [[ $v21_purchases == 1 ]]; then
+if [[ $owner_reminders == 1 ]]; then
+  phase=pre-024-backup-and-restore
+  backup_and_rehearse_018
+  runtime_v21 --prepare-reminders
+  phase=database-024
+  check_024
+  if [[ $db_state == pending ]]; then
+    migration=$(python3 -I -B "$launch_dir/prepare-024.py" --apply "$sql_source")
+    sql <<< "$migration" >/dev/null
+  fi
+  check_024
+  [[ $db_state == ready ]] || fail '024 提交后核查失败。'
+elif [[ $v21_purchases == 1 ]]; then
   check_023
   if [[ $db_state == pending ]]; then
     phase=approve-022-023
@@ -762,11 +825,19 @@ if [[ $v21_pc == 1 ]]; then
     fail '候选构建期间正式版本或原有配置已变化。'
 elif [[ $v21 == 1 ]]; then runtime_v21 --prepare; fi
 promoted=1
-if [[ $v21 == 1 && $v21_pc == 0 ]]; then runtime_v21 --apply; fi
+if [[ $owner_reminders == 1 ]]; then
+  runtime_v21 --apply-reminders
+elif [[ $v21 == 1 && $v21_pc == 0 ]]; then
+  runtime_v21 --apply
+fi
 select_release "$new"
 systemctl restart chunmo-staging-api
 wait_health "$commit" || fail '新版网页、API 或员工服务未通过验收。'
-if [[ $v21_purchases == 1 ]]; then
+if [[ $owner_reminders == 1 ]]; then
+  phase=post-024-acceptance
+  check_024
+  [[ $db_state == ready ]] || fail '上线后 024 核查失败。'
+elif [[ $v21_purchases == 1 ]]; then
   phase=post-022-023-acceptance
   check_023
   [[ $db_state == ready ]] || fail '上线后 022/023 核查失败。'
@@ -784,7 +855,9 @@ elif [[ $owner_018 == 1 ]]; then
   [[ $db_state == ready ]] || fail '上线后 018 核查失败。'
 fi
 phase=complete
-if [[ $employee_lifecycle == 1 ]]; then
+if [[ $owner_reminders == 1 ]]; then
+  printf 'PASS 正式网页和 API 已更新 %s，业主采购提醒已开启，回退基线 %s。\n' "$commit" "$previous"
+elif [[ $employee_lifecycle == 1 ]]; then
   promoted=0
   printf 'PASS 正式网页和 API 已更新 %s，回退基线 %s。\n' "$commit" "$previous"
   employee_stock_postcheck

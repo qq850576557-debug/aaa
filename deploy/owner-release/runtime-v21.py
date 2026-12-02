@@ -44,12 +44,12 @@ def verify_config(values):
     return enabled
 
 
-def prepare(runtime, current, directory):
+def prepare(runtime, current, directory, changes):
     text = current
-    for flag in new_flags:
-        text, replacements = re.subn(r'(?m)^[ \t]*' + flag + r'[ \t]*=[^\n]*$', flag + '=1', text)
+    for flag, value in changes.items():
+        text, replacements = re.subn(r'(?m)^[ \t]*' + flag + r'[ \t]*=[^\n]*$', flag + '=' + value, text)
         if not replacements:
-            text = text.rstrip('\n') + '\n' + flag + '=1\n'
+            text = text.rstrip('\n') + '\n' + flag + '=' + value + '\n'
     if directory.exists():
         check(not directory.is_symlink() and (directory / 'before').is_file() and
               protected(directory / 'before') == current and protected(directory / 'after') == text,
@@ -68,19 +68,30 @@ def prepare(runtime, current, directory):
 
 def run(operation, root, candidate):
     check(bool(re.fullmatch(r'[a-f0-9]{40}', candidate)), '无效发布 SHA')
+    reminders = operation.endswith('-reminders')
+    if reminders:
+        operation = operation[:-len('-reminders')]
     umask = os.umask(0o077)
     try:
         runtime = root / 'runtime.env'
         current = protected(runtime)
         values = env_values(current)
-        directory = root / ('release-v21-' + candidate)
+        directory = root / (('release-reminders-' if reminders else 'release-v21-') + candidate)
         if operation == '--owner-state':
             print(owner_state(values))
         elif operation == '--verify':
             verify_config(values)
             print('PASS 正式微信配置及现有试点连接通过核查。')
         elif operation == '--prepare':
-            prepare(runtime, current, directory)
+            if reminders:
+                check(values.get('APP_ENV') == 'production' and owner_state(values) == '1'
+                      and values.get('CHUNMO_OWNER_REMINDER_MODE', 'off') in ('', 'off')
+                      and not values.get('CHUNMO_OWNER_REMINDER_TEST_MEMBERS'),
+                      '现有正式采购或提醒配置与上线基线不符')
+                changes = {'CHUNMO_OWNER_REMINDER_MODE': 'live'}
+            else:
+                changes = dict.fromkeys(new_flags, '1')
+            prepare(runtime, current, directory, changes)
         elif operation in ('--apply', '--restore'):
             before, after = ('before', 'after') if operation == '--apply' else ('after', 'before')
             check(directory.is_dir() and not directory.is_symlink(), '找不到回退配置目录')

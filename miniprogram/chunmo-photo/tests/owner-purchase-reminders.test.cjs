@@ -54,59 +54,52 @@ test('one gesture starts the native subscription and only acceptance registers o
       else options.success({ 'real-template': result });
     },
     login: async () => ({ code: 'new-wx-code' }),
+    showToast() {},
   };
-  const reject = view.subscribe();
+  view.openReminder();
+  const reject = view.allowReminder();
   assert.equal(opened, 1);
   await reject;
-  assert.match(view.data.feedback, /拒绝/);
+  assert.equal(view.data.sheetOpen, false);
+  assert.equal(view.data.subscribed, false);
   assert.equal(records, 0);
   failure = { errMsg: 'requestSubscribeMessage:fail cancel' };
-  await view.subscribe();
-  assert.match(view.data.feedback, /取消/);
+  view.openReminder();
+  await view.allowReminder();
+  assert.equal(view.data.sheetOpen, false);
+  assert.equal(view.data.subscribed, false);
   failure = { errMsg: 'requestSubscribeMessage:fail api unavailable' };
-  await view.subscribe();
+  view.openReminder();
+  await view.allowReminder();
   assert.match(view.data.feedback, /失败/);
   assert.equal(records, 0);
   failure = null;
   result = 'accept';
-  await view.subscribe();
-  assert.equal(view.data.quota, 1);
+  await view.allowReminder();
+  assert.equal(view.data.subscribed, true);
   assert.equal(records, 1);
-  view.data.mock = true;
-  await view.subscribe();
+  view.openReminder();
+  await view.allowReminder();
   assert.equal(opened, 4);
-  await view.simulate();
-  assert.equal(records, 2);
+  assert.equal(records, 1);
 });
 
-test('isolated consent immediately checks and reports the result without registering a second grant', async (t) => {
+test('isolated consent immediately checks without exposing test controls or granting it twice', async (t) => {
   const oldWx = global.wx;
   t.after(() => { global.wx = oldWx; });
-  global.wx = { login: async () => ({ code: 'test-code' }) };
+  let toast = '';
+  global.wx = { login: async () => ({ code: 'test-code' }), showToast: ({ title }) => { toast = title; } };
   t.mock.method(store, 'ownerIdentity', () => ({ id: 'alice' }));
   const record = t.mock.method(session, 'recordReminder', async () => ({ quota: 1 }));
-  let result = { sent: 1 };
-  const scan = t.mock.method(session, 'testReminder', async () => ({ quota: 0, result }));
+  const scan = t.mock.method(session, 'testReminder', async () => ({ quota: 0, result: { sent: 1 } }));
   const view = page(reminder, { templateId: 'test-template', testable: true, mock: true });
-  await view.simulate();
-  assert.match(view.data.feedback, /模拟发送成功 1 条/);
-  assert.equal(view.data.quota, 0);
+  view.openReminder();
+  await view.allowReminder();
+  assert.equal(view.data.subscribed, false);
+  assert.equal(view.data.sheetOpen, false);
+  assert.equal(toast, '');
   assert.equal(record.mock.callCount(), 1);
   assert.equal(scan.mock.callCount(), 1);
-  view.data.mock = false;
-  result = { failed: 1, wechatCodes: [43101] };
-  await view.testReminder();
-  assert.match(view.data.feedback, /未认可本次授权.*43101/);
-  result = { alreadyAttempted: 2 };
-  await view.testReminder();
-  assert.match(view.data.feedback, /已有发送记录/);
-  result = {};
-  await view.testReminder();
-  assert.match(view.data.feedback, /没有符合条件/);
-  result = { sent: 1 };
-  await view.testReminder();
-  assert.match(view.data.feedback, /微信已受理/);
-  assert.equal(record.mock.callCount(), 1);
 });
 
 test('verified home offers the guide once per account and leaves authorization to the owner', async (t) => {
@@ -133,7 +126,7 @@ test('verified home offers the guide once per account and leaves authorization t
   await first.onShow();
   assert.equal(first.data.reminderGuide.templateId, 'test-template');
   assert.ok([...storage.keys()].some((key) => key.endsWith('.guide-skip')));
-  first.dismissReminderGuide();
+  first.declineReminder();
   assert.equal(first.data.reminderGuide, null);
   await first.onShow();
   const repeat = open();
@@ -165,6 +158,7 @@ test('home confirmation invokes WeChat in the tap stack and registers only accep
   let owner = 'guide-tap';
   let opened = 0;
   let callbacks;
+  let toast = '';
   t.mock.method(store, 'ownerIdentity', () => ({ id: owner }));
   t.mock.method(store, 'remindersEnabled', () => true);
   const record = t.mock.method(session, 'recordReminder', async (code, template) => {
@@ -179,31 +173,30 @@ test('home confirmation invokes WeChat in the tap stack and registers only accep
       callbacks = options;
     },
     login: async () => ({ code: 'fresh-code' }),
+    showToast: ({ title }) => { toast = title; },
   };
   const view = page(home, { reminderGuide: { templateId: 'test-template', testable: true } });
   view.reminderGuideOwner = owner;
-  const declined = view.enableReminderGuide();
+  const declined = view.allowReminder();
   assert.equal(opened, 1);
-  await view.enableReminderGuide();
+  await view.allowReminder();
   assert.equal(opened, 1);
   callbacks.success({ 'test-template': 'reject' });
   await declined;
-  assert.match(view.data.reminderGuideFeedback, /已拒绝/);
+  assert.equal(view.data.reminderGuide, null);
   assert.equal(record.mock.callCount(), 0);
-  const accepted = view.enableReminderGuide();
+  view.data.reminderGuide = { templateId: 'test-template', testable: true };
+  const accepted = view.allowReminder();
   assert.equal(opened, 2);
   callbacks.success({ 'test-template': 'accept' });
   await accepted;
   assert.equal(record.mock.callCount(), 1);
   assert.equal(scan.mock.callCount(), 1);
-  assert.equal(view.data.reminderGuideDone, true);
-  assert.match(view.data.reminderGuideFeedback, /微信已受理/);
-  view.dismissReminderGuide();
+  assert.equal(toast, '提醒已发送');
   assert.equal(view.data.reminderGuide, null);
 
   view.data.reminderGuide = { templateId: 'test-template' };
-  view.data.reminderGuideDone = false;
-  const pending = view.enableReminderGuide();
+  const pending = view.allowReminder();
   owner = 'different-owner';
   callbacks.success({ 'test-template': 'accept' });
   await pending;
