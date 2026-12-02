@@ -128,22 +128,34 @@ fi
 
 v21=0
 if [[ ${1:-} == --v21 ]]; then v21=1; shift; fi
-pin=${1:-}
 reminder_mode=
 reminder_members=
+reminder_login_flag=--prompt-password
 if [[ ${1:-} == --reminders || ${1:-} == --reminders-trial ]]; then
   reminder_mode=mock
   if [[ $1 == --reminders-trial ]]; then reminder_mode=trial; fi
-  reminder_members=${2:-}
-  [[ $reminder_members =~ ^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}(,[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12})*$ ]] ||
-    fail '请提供经确认的测试业主 UUID（可用英文逗号分隔）'
-  shift 2
-  pin=${1:-}
+  if (( $# == 3 )); then
+    reminder_members=$2
+    shift
+  elif (( $# == 2 )); then
+    reminder_login_flag=--saved-reminder-login
+  else
+    fail '请输入 --reminders [UUID[,UUID]] 完整GitSHA'
+  fi
+  shift
   v21=1
 fi
+pin=${1:-}
 [[ $# == 1 && $pin =~ ^[a-f0-9]{40}$ ]] || fail '请提供已审核的完整 Git SHA'
 git -C "$repo" merge-base --is-ancestor 69af2ffbc5060e1a7c32336b02d7aea6bfcb06e6 "$pin" ||
   fail '提交缺少已审核的基础版本'
+if [[ $reminder_mode ]]; then
+  if [[ $reminder_login_flag == --saved-reminder-login ]]; then
+    reminder_members=$(python3 -B "$(dirname -- "${BASH_SOURCE[0]}")/smoke.py" --reminder-members)
+  fi
+  [[ $reminder_members =~ ^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}(,[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12})*$ ]] ||
+    fail '请提供经确认的测试业主 UUID（可用英文逗号分隔）'
+fi
 current_release=$(health "$test_origin" test) || fail '测试站健康检查失败，请先确认上次回退状态'
 previous_upgrade=
 if [[ -e $pointer || -L $pointer ]]; then
@@ -526,7 +538,7 @@ if [[ $reminder_mode ]]; then
   curl -fsS --max-time 10 "$test_origin/api/health" | python3 -c     'import json,sys; assert json.load(sys.stdin)["capabilities"]["ownerPurchaseReminders"]==sys.argv[1]' "$reminder_mode"
 fi
 smoke_flags=(--upgrade)
-if [[ $reminder_mode ]]; then smoke_flags+=(--prompt-password); fi
+if [[ $reminder_mode ]]; then smoke_flags+=("$reminder_login_flag"); fi
 if (( v21 )); then smoke_flags+=(--design); fi
 PYTHONDONTWRITEBYTECODE=1 python3 "$upgrade/source/deploy/owner-test/smoke.py" "$state/login.txt" "${smoke_flags[@]}"
 [[ $(health https://chmsj.cn production) == "$prod" ]]

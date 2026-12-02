@@ -5,6 +5,7 @@
 ## 隔离验证
 
 - 先使用发布命令的 `--reminders` 模式。只把自愿联调、已获测试住宅授权的测试业主 UUID 填入名单。测试包可在 `https://owner-test.chmsj.cn/chunmo-owner-test.zip` 下载。用隔离站实际 AppID 导入，保持域名校验。
+- 可在 Workbench root 终端执行 `python3 -B deploy/owner-test/smoke.py --remember-reminders UUID` 保存测试业主和负责人密码。该命令验证隔离站登录后写入 `/etc/chunmo-owner-test/reminder-login.json`，文件权限为 `0600`。密码通过终端隐藏输入。后续调用 `upgrade-purchases.sh --reminders 完整GitSHA` 会自动读取并在构建前校验凭证。测试名单或密码有变更时，重新执行同一配置命令。
 - 在测试住宅发布两个最迟采购日期距今天 0–15 天的待采购事项。以测试业主打开「个人中心 → 采购提醒」，点击「模拟一次授权」。同一住宅的符合条件事项应只消耗一次额度，不调用微信发送接口。
 - 测试负责人在已登录测试网页的浏览器控制台运行以下命令立即扫描。页面域名、角色和测试名单都要满足。重复执行仍遵守已有去重记录。
 
