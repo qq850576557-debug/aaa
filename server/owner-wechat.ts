@@ -103,7 +103,11 @@ export function officialOwnerWechat(appId: string, secret: string, http = fetch)
         if (result?.errcode === 0) return { state: 'sent', reason: '' };
         if (result?.errcode === 40001 || result?.errcode === 42001) cached = undefined;
         if (!Number.isInteger(result?.errcode)) return { state: 'unknown', reason: 'transport_unknown' };
-        return { state: 'failed', reason: result.errcode === 43101 ? 'wx_no_authorization' : 'wx_rejected' };
+        return {
+          state: 'failed',
+          reason: result.errcode === 43101 ? 'wx_no_authorization' : 'wx_rejected',
+          wechatCode: result.errcode,
+        };
       } catch {
         return { state: 'unknown', reason: 'transport_unknown' };
       }

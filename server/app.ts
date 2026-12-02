@@ -167,7 +167,8 @@ export function createApp({
       }),
     );
   }
-  miniOwnerRoutes(app, ownerPortal);
+  const reminderTestScan = config.APP_ENV === 'test' ? createReminderWorker(pool, ownerPortal) : undefined;
+  miniOwnerRoutes(app, ownerPortal, reminderTestScan && ((member) => reminderTestScan(true, member)));
   miniEmployeeSessions(app, employeeWechat, announcePresence);
   miniUnifiedRoutes(app, unifiedLogin, employeeWechat, ownerPortal);
   let hashing = 0;
@@ -205,6 +206,7 @@ export function createApp({
           studioDaily,
           ...(ownerPortal && ownerPurchasesEnabled() ? { ownerPurchases: true } : {}),
           ...(ownerPortal && reminderSettings() ? { ownerPurchaseReminders: reminderSettings()!.mode } : {}),
+          ...(reminderTestScan ? { ownerPurchaseReminderInstantTest: true } : {}),
         },
       });
     } catch (e) {
@@ -274,10 +276,9 @@ export function createApp({
   staffWechatAccounts(app, unifiedLogin, revokeEmployeeStreams);
   employeeLifecycleRoutes(app, revokeEmployeeStreams, unifiedLogin);
   if (ownerPortal && ownerPurchasesEnabled()) staffOwnerPurchaseRoutes(app, ownerPortal.wechat);
-  if (config.APP_ENV === 'test' && reminderSettings() && ownerPortal) {
-    const scan = createReminderWorker(pool, ownerPortal);
-    if (scan) app.post('/api/owner-purchase-reminders/test-run', owner, async (_req, res) => {
-      res.json(await scan(true));
+  if (reminderTestScan) {
+    app.post('/api/owner-purchase-reminders/test-run', owner, async (_req, res) => {
+      res.json(await reminderTestScan(true));
     });
   }
   purchaseRoutes(app);

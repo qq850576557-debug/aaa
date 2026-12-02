@@ -157,6 +157,7 @@ module.exports = {
   projectDesign,
   reminderStatus: () => reminderRequest(),
   recordReminder: (code, templateId) => reminderRequest('/consent', { code, templateId }),
+  testReminder: () => reminderRequest('/test-run', {}),
   feedback,
   photo,
 };

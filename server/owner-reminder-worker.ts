@@ -19,7 +19,7 @@ type WorkerOptions = ReminderSettings & { appId: string; key: string; sender: Re
 type Group = { workspace_id: string; project_id: string; member_id: string };
 type Candidate = { id: string; title: string; due: string; project_title: string };
 
-const pending = `FROM owner_portal.available_project p
+const eligible = `FROM owner_portal.available_project p
   JOIN owner_portal.member m ON m.id=p.member_id
   JOIN owner_portal.purchase_staff x ON x.workspace_id=p.workspace_id AND x.project_id=p.id
   JOIN public.purchase canonical ON canonical.workspace_id=x.workspace_id AND canonical.project_id=x.project_id AND canonical.id=x.id
@@ -28,8 +28,8 @@ const pending = `FROM owner_portal.available_project p
   WHERE x.published AND x.responsibility='owner' AND NOT x.complete AND NOT x.bought
     AND canonical.payload->>'status'='待采购'
     AND x.due BETWEEN $4::text AND to_char(($4::text)::date+15,'YYYY-MM-DD')
-    AND (m.app_id IS NULL OR m.app_id=$1) AND ($5::uuid[] IS NULL OR p.member_id=ANY($5))
-    AND i.attempt_id IS NULL`;
+    AND (m.app_id IS NULL OR m.app_id=$1) AND ($5::uuid[] IS NULL OR p.member_id=ANY($5))`;
+const pending = eligible + ' AND i.attempt_id IS NULL';
 
 async function saveItems(
   c: PoolClient,
@@ -75,7 +75,7 @@ async function groupSend(
   const locked = (
     await c.query('SELECT pg_try_advisory_lock(hashtextextended($1,16)) AS acquired', [workspace])
   ).rows[0].acquired;
-  if (!locked) return 'blocked';
+  if (!locked) return { state: 'blocked' as const };
   try {
     await c.query('BEGIN');
     let delivery: { id: string; openid: string | undefined; message: ReminderMessage } | undefined;
@@ -158,7 +158,7 @@ async function groupSend(
       await c.query('ROLLBACK').catch(() => {});
       throw error;
     }
-    if (!delivery) return unauthorized ? 'unauthorized' : 'skipped';
+    if (!delivery) return { state: unauthorized ? 'unauthorized' as const : 'skipped' as const };
     let outcome: NoticeOutcome = { state: 'failed', reason: 'invalid_recipient' };
     if (delivery.openid) {
       try {
@@ -172,7 +172,7 @@ async function groupSend(
       WHERE id=$1 AND state='sending'`,
       [delivery.id, outcome.state, outcome.reason],
     );
-    return outcome.state;
+    return outcome;
   } finally {
     await c.query('SELECT pg_advisory_unlock(hashtextextended($1,16))', [workspace]);
   }
@@ -187,7 +187,10 @@ export async function runPurchaseReminders(
   const { day, due } = shanghaiReminderTime(now);
   if (testScan && (options.mode === 'live' || !options.testMembers?.length))
     throw Error('isolated scan only');
-  const result = { day, sent: 0, failed: 0, unknown: 0, unauthorized: 0, skipped: 0, blocked: 0 };
+  const result = {
+    day, sent: 0, failed: 0, unknown: 0, unauthorized: 0, skipped: 0, blocked: 0,
+    alreadyAttempted: 0, reasons: [] as string[], wechatCodes: [] as number[],
+  };
   if (!testScan && !due) return result;
   const c = await db.connect();
   let failed: Error | undefined;
@@ -202,8 +205,9 @@ export async function runPurchaseReminders(
     try {
       await c.query(
         `UPDATE owner_portal.reminder_attempt SET state='unknown',reason='restart_unknown',finished_at=clock_timestamp()
-        WHERE app_id=$1 AND template_id=$2 AND mode=$3 AND state='sending'`,
-        channel,
+        WHERE app_id=$1 AND template_id=$2 AND mode=$3 AND state='sending'
+          AND ($4::uuid[] IS NULL OR member_id=ANY($4))`,
+        [...channel, testMembers],
       );
       if (
         !testScan &&
@@ -230,7 +234,21 @@ export async function runPurchaseReminders(
           filters,
         )
       ).rows;
-      for (const group of groups) result[await groupSend(c, options, group, filters)]++;
+      if (testScan && !groups.length) {
+        const attempted = await c.query<{ count: number }>(
+          'SELECT count(*)::integer AS count ' + eligible + ' AND i.attempt_id IS NOT NULL', filters,
+        );
+        result.alreadyAttempted = attempted.rows[0].count;
+      }
+      for (const group of groups) {
+        const outcome = await groupSend(c, options, group, filters);
+        result[outcome.state]++;
+        if (testScan && 'reason' in outcome && outcome.reason && !result.reasons.includes(outcome.reason))
+          result.reasons.push(outcome.reason);
+        if (testScan && outcome.state === 'failed' && outcome.wechatCode !== undefined &&
+            !result.wechatCodes.includes(outcome.wechatCode))
+          result.wechatCodes.push(outcome.wechatCode);
+      }
       if (!testScan && !result.blocked)
         await c.query(
           `INSERT INTO owner_portal.reminder_run(app_id,template_id,mode,day)

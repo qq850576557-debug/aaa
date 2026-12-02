@@ -535,7 +535,12 @@ fi
 curl -fsS --max-time 20 "$test_origin/chunmo-owner-test.zip" -o "$upgrade/download.zip"
 cmp "$job/chunmo-owner-test.zip" "$upgrade/download.zip"
 if [[ $reminder_mode ]]; then
-  curl -fsS --max-time 10 "$test_origin/api/health" | python3 -c     'import json,sys; assert json.load(sys.stdin)["capabilities"]["ownerPurchaseReminders"]==sys.argv[1]' "$reminder_mode"
+  curl -fsS --max-time 10 "$test_origin/api/health" | python3 -c '
+import json, sys
+capabilities = json.load(sys.stdin)["capabilities"]
+assert capabilities["ownerPurchaseReminders"] == sys.argv[1]
+assert capabilities["ownerPurchaseReminderInstantTest"] is True
+' "$reminder_mode"
 fi
 smoke_flags=(--upgrade)
 if [[ $reminder_mode ]]; then smoke_flags+=("$reminder_login_flag"); fi

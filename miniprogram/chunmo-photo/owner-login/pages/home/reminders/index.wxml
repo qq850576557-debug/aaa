@@ -5,9 +5,11 @@
     <template is="load-state" data="{{error: error, loading: loading}}" />
     <view wx:if="{{templateId}}" class="portal-card reminder-card">
       <text>授权一次，可接收一条采购提醒。距截止日期 15 天内的待采购事项按住宅合并提醒。</text>
+      <text wx:if="{{testable}}">{{mock ? '当前为模拟测试，结果显示在本页及电脑端。' : '当前为微信真机测试，授权后会立即检查。'}}</text>
       <text class="reminder-quota">可用次数 {{quota}}</text>
       <button wx:if="{{!mock}}" class="reminder-cta" bindtap="subscribe" disabled="{{busy}}">订阅一次提醒</button>
       <button wx:if="{{mock}}" class="reminder-cta" bindtap="simulate" disabled="{{busy}}">模拟一次授权</button>
+      <button wx:if="{{testable}}" class="reminder-cta reminder-cta--secondary" bindtap="testReminder" disabled="{{busy}}">立即检查</button>
       <spring-notice wx:if="{{feedback}}" text="{{feedback}}" />
     </view>
   </view>

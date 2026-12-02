@@ -9,10 +9,14 @@
 .reminder-quota {
   color: #59695f;
 }
-.reminder-cta {
+.portal .reminder-cta {
   width: 100%;
   border-radius: 48rpx;
   background: #244e42;
   color: #fff;
   font-size: 28rpx;
+}
+.portal .reminder-cta--secondary {
+  background: #edf1e8;
+  color: #244e42;
 }

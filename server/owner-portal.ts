@@ -1,4 +1,4 @@
-import { memberReminderEnabled, ownerReminderRoutes } from './owner-reminders';
+import { memberReminderEnabled, ownerReminderRoutes, type ReminderTestScan } from './owner-reminders';
 import { ownerDesignMiniRoutes } from './owner-design';
 import express, { type Express, type Request } from 'express';
 import pg from 'pg';
@@ -148,7 +148,7 @@ export async function boundMiniOwner(options: OwnerPortalOptions, openId: string
   });
 }
 
-export function miniOwnerRoutes(app: Express, options?: OwnerPortalOptions) {
+export function miniOwnerRoutes(app: Express, options?: OwnerPortalOptions, testScan?: ReminderTestScan) {
   const router = express.Router();
   app.use(prefix, router);
   router.use((_req, res, next) => {
@@ -178,7 +178,7 @@ export function miniOwnerRoutes(app: Express, options?: OwnerPortalOptions) {
   if (ownerPurchasesEnabled()) ownerPurchaseRoutes(router, db, current);
   ownerDesignMiniRoutes(router, db, current);
   router.use(express.json({ limit: '8kb' }));
-  if (ownerPurchasesEnabled()) ownerReminderRoutes(router, db, current, key, wechat, digest);
+  if (ownerPurchasesEnabled()) ownerReminderRoutes(router, db, current, key, wechat, digest, testScan);
   const projects = (id: string) =>
     db.query(
       'SELECT id,title,phase FROM owner_portal.available_project WHERE member_id=$1 ORDER BY title,id',

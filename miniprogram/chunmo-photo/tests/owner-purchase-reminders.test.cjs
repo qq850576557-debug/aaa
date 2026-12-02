@@ -78,6 +78,36 @@ test('one gesture starts the native subscription and only acceptance registers o
   assert.equal(records, 2);
 });
 
+test('isolated consent immediately checks and reports the result without registering a second grant', async (t) => {
+  const oldWx = global.wx;
+  t.after(() => { global.wx = oldWx; });
+  global.wx = { login: async () => ({ code: 'test-code' }) };
+  t.mock.method(store, 'ownerIdentity', () => ({ id: 'alice' }));
+  const record = t.mock.method(session, 'recordReminder', async () => ({ quota: 1 }));
+  let result = { sent: 1 };
+  const scan = t.mock.method(session, 'testReminder', async () => ({ quota: 0, result }));
+  const view = page(reminder, { templateId: 'test-template', testable: true, mock: true });
+  await view.simulate();
+  assert.match(view.data.feedback, /模拟发送成功 1 条/);
+  assert.equal(view.data.quota, 0);
+  assert.equal(record.mock.callCount(), 1);
+  assert.equal(scan.mock.callCount(), 1);
+  view.data.mock = false;
+  result = { failed: 1, wechatCodes: [43101] };
+  await view.testReminder();
+  assert.match(view.data.feedback, /未认可本次授权.*43101/);
+  result = { alreadyAttempted: 2 };
+  await view.testReminder();
+  assert.match(view.data.feedback, /已有发送记录/);
+  result = {};
+  await view.testReminder();
+  assert.match(view.data.feedback, /没有符合条件/);
+  result = { sent: 1 };
+  await view.testReminder();
+  assert.match(view.data.feedback, /微信已受理/);
+  assert.equal(record.mock.callCount(), 1);
+});
+
 test('a notification uses a fresh authenticated residence list before loading the requested home', async (t) => {
   const oldWx = global.wx;
   t.after(() => {

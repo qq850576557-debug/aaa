@@ -3,6 +3,7 @@ export type NoticeOutcome =
   | {
       state: 'failed';
       reason: 'wx_no_authorization' | 'wx_rejected' | 'token_unavailable' | 'invalid_recipient';
+      wechatCode?: number;
     }
   | { state: 'unknown'; reason: 'transport_unknown' };
 
@@ -46,7 +47,7 @@ export function reminderMessage(
     data: {
       thing4: { value: thing(projectTitle) || '住宅项目' },
       thing2: { value: (thing(nearest.title, 20 - suffix.length) || '采购事项') + suffix },
-      time10: { value: `${y}年${m}月${d}日` },
+      time10: { value: `${y}年${m}月${d}日 23:59` },
       phrase12: { value: '待采购' },
       thing5: { value: thing(`共${count}项，最早${days === 0 ? '今天到期' : days + '天后到期'}`) },
     },

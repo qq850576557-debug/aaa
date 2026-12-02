@@ -2,6 +2,29 @@ const ownerSession = require('../../../owner-session');
 const store = require('../../../fixture-store');
 const { back } = require('../../../preview');
 
+function testFeedback(result, mock) {
+  const lines = [];
+  if (result.sent) lines.push(mock
+    ? `模拟发送成功 ${result.sent} 条，可在电脑端查看记录。`
+    : `微信已受理 ${result.sent} 条，请查看微信「服务通知」。`);
+  if (result.unauthorized) lines.push('没有可用授权，请先订阅一次。');
+  if (result.unknown) lines.push('发送结果待核对，请先查看微信服务通知。');
+  if (result.failed) {
+    const reasons = result.reasons || [];
+    const codes = result.wechatCodes || [];
+    if (reasons.includes('token_unavailable')) lines.push('服务端暂未取得微信凭证。');
+    if (reasons.includes('invalid_recipient')) lines.push('无法验证已保存的微信接收身份。');
+    if (codes.includes(43101)) lines.push('微信未认可本次授权，请检查小程序的订阅设置。');
+    if (codes.includes(40037)) lines.push('请核对体验版 AppID 的订阅模板。');
+    if (codes.includes(41030)) lines.push('请核对体验版中的采购列表路径。');
+    if (codes.includes(47003)) lines.push('微信拒绝了模板字段内容。');
+    lines.push(codes.length ? `发送失败，微信错误码 ${codes.join('、')}。` : '发送失败。');
+  }
+  if (result.blocked) lines.push('系统正在扫描，可稍后点「立即检查」。');
+  if (result.alreadyAttempted) lines.push('符合条件的事项已有发送记录，请另建一条测试。');
+  return lines.join(' ') || '没有符合条件的事项。请确认业主可见、状态为待采购，且截止日期在今天到未来 15 天内。';
+}
+
 Page({
   data: {
     ready: false,
@@ -13,6 +36,7 @@ Page({
     templateId: '',
     quota: 0,
     mock: false,
+    testable: false,
   },
   onLoad() {
     if (!store.open(this)) return;
@@ -26,10 +50,11 @@ Page({
         templateId: status.enabled ? status.templateId : '',
         quota: status.quota ?? 0,
         mock: status.enabled && status.mode === 'mock',
+        testable: status.enabled && status.testable === true,
         error: status.enabled ? '' : '采购订阅提醒暂未开放',
       });
     } catch (error) {
-      this.setData({ error: error.message, templateId: '' });
+      this.setData({ error: error.message, templateId: '', testable: false });
     } finally {
       this.setData({ loading: false });
     }
@@ -85,6 +110,28 @@ Page({
       quota: result.quota,
       feedback: this.data.mock ? '已登记一次模拟提醒' : '已登记一次采购提醒',
     });
+    if (this.data.testable) await this.checkNow(owner);
+  },
+  async checkNow(owner) {
+    if (!owner || owner !== store.ownerIdentity()?.id) return;
+    this.setData({ feedback: '正在检查采购事项…' });
+    try {
+      const { quota, result } = await ownerSession.testReminder();
+      if (owner === store.ownerIdentity()?.id)
+        this.setData({ quota, feedback: testFeedback(result, this.data.mock) });
+    } catch (error) {
+      if (owner === store.ownerIdentity()?.id)
+        this.setData({ feedback: `测试检查未完成。${error.message || '请稍后再试。'}` });
+    }
+  },
+  async testReminder() {
+    if (!this.data.testable || this.data.busy) return;
+    this.setData({ busy: true });
+    try {
+      await this.checkNow(store.ownerIdentity()?.id);
+    } finally {
+      this.setData({ busy: false });
+    }
   },
   back() {
     back();

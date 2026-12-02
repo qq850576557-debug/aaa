@@ -10,6 +10,7 @@ import { mockReminderSender, runPurchaseReminders } from './owner-reminder-worke
 
 type Identity = { id: string; hash: string };
 type Digest = (purpose: string, ...values: string[]) => string;
+export type ReminderTestScan = (member: string) => ReturnType<typeof runPurchaseReminders>;
 
 export function memberReminderEnabled(wechat: OwnerWechat, member: string) {
   const settings = reminderSettings();
@@ -27,6 +28,7 @@ export function ownerReminderRoutes(
   key: string,
   wechat: OwnerWechat,
   digest: Digest,
+  testScan?: ReminderTestScan,
 ) {
   const path = '/purchase-reminders';
   const settings = reminderSettings();
@@ -52,7 +54,21 @@ export function ownerReminderRoutes(
       mode: settings!.mode,
       templateId: settings!.template,
       quota: row.quota,
+      ...(testScan && settings?.mode !== 'live' ? { testable: true } : {}),
     };
+  };
+  const limit = async (purpose: string, member: string, max: number) => {
+    const rate = (
+      await db.query(
+        `INSERT INTO owner_portal.login_limit VALUES($1,1,now()+interval '1 minute')
+         ON CONFLICT(digest) DO UPDATE SET
+           attempts=CASE WHEN login_limit.expires_at<=now() THEN 1 ELSE login_limit.attempts+1 END,
+           expires_at=CASE WHEN login_limit.expires_at<=now() THEN now()+interval '1 minute' ELSE login_limit.expires_at END
+         RETURNING attempts`,
+        [digest(purpose, member)],
+      )
+    ).rows[0].attempts;
+    if (rate > max) throw new ApiError(429, '操作频繁，请稍后重试');
   };
   router.get(path, async (req, res) => {
     const member = await current(req);
@@ -87,17 +103,7 @@ export function ownerReminderRoutes(
         ])
       ).rows[0].accepted === true;
     if (!(await register(null, null))) {
-      const rate = (
-        await db.query(
-          `INSERT INTO owner_portal.login_limit VALUES($1,1,now()+interval '1 minute')
-         ON CONFLICT(digest) DO UPDATE SET
-           attempts=CASE WHEN login_limit.expires_at<=now() THEN 1 ELSE login_limit.attempts+1 END,
-           expires_at=CASE WHEN login_limit.expires_at<=now() THEN now()+interval '1 minute' ELSE login_limit.expires_at END
-         RETURNING attempts`,
-          [digest('owner-reminder-rate', member.id)],
-        )
-      ).rows[0].attempts;
-      if (rate > 12) throw new ApiError(429, '操作频繁，请稍后重试');
+      await limit('owner-reminder-rate', member.id, 12);
       const openid = await wechat.openId!(code);
       const sealed = sealReminderRecipient(
         key,
@@ -116,6 +122,19 @@ export function ownerReminderRoutes(
     }
     res.json(await quota(member.hash));
   });
+  if (testScan && settings && settings.mode !== 'live') {
+    router.post(path + '/test-run', async (req, res) => {
+      const member = await current(req);
+      if (!permits(member.id)) throw new ApiError(404, '采购提醒测试暂未开放');
+      source(req);
+      if (!req.is('application/json')) throw new ApiError(415, '需要JSON请求');
+      z.object({}).strict().parse(req.body);
+      await quota(member.hash);
+      await limit('owner-reminder-test-rate', member.id, 6);
+      const result = await testScan(member.id);
+      res.json({ ...(await quota(member.hash)), result });
+    });
+  }
 }
 
 export async function staffReminderStatus(
@@ -169,13 +188,16 @@ export function createReminderWorker(pool: Pool, portal: OwnerPortalOptions | un
       ? mockReminderSender
       : (id: string, template: string, message: Parameters<typeof mockReminderSender>[2]) =>
           wechat.sendReminder!(id, template, message, settings.mode === 'trial');
-  return (testScan = false) =>
-    runPurchaseReminders(
+  return (testScan = false, member?: string) => {
+    if (member && (!testScan || !settings.testMembers?.includes(member)))
+      throw new ApiError(404, '采购提醒测试暂未开放');
+    return runPurchaseReminders(
       pool,
-      { ...settings, appId: wechat.appId, key, sender },
+      { ...settings, testMembers: member ? [member] : settings.testMembers, appId: wechat.appId, key, sender },
       new Date(),
       testScan,
     );
+  };
 }
 
 export async function assertReminderReady(staff: Pool, portal: OwnerPortalOptions | undefined) {
