@@ -1,5 +1,7 @@
 const { withUi } = require('../../ui-tuning');
 const store = require('../../fixture-store');
+const ownerSession = require('../../owner-session');
+const subscription = require('../../reminder-subscription');
 const { setChanged } = require('../../../lib/page-data');
 const { go, routes } = require('../../preview');
 
@@ -28,6 +30,10 @@ Page(
       activeTab: 'home',
       profileMounted: false,
       refreshingTab: '',
+      reminderGuide: null,
+      reminderGuideBusy: false,
+      reminderGuideDone: false,
+      reminderGuideFeedback: '',
     },
     onLoad() {
       store.open(this);
@@ -42,6 +48,7 @@ Page(
             totalCount: 0,
             overdueCount: 0,
             profileMounted: false,
+            reminderGuide: null,
             ready: false,
           });
           return;
@@ -54,11 +61,79 @@ Page(
         this.setData({ capsuleStyle: `--home-capsule-left: ${capsule.left}px;` });
     },
     onShow() {
-      if (this.data.ready) return this.refresh(true);
+      this.shown = true;
+      if (this.data.ready) return Promise.resolve(this.refresh(true)).then(() => this.offerReminderGuide());
+    },
+    onHide() {
+      this.shown = false;
     },
     onUnload() {
       this.stopWatching?.();
       this.unloaded = true;
+    },
+    async offerReminderGuide() {
+      const owner = store.ownerIdentity()?.id;
+      if (this.data.reminderGuide && (!store.remindersEnabled() || owner !== this.reminderGuideOwner))
+        this.setData({ reminderGuide: null });
+      if (!owner || this.data.reminderGuide || this.readingReminderGuide ||
+          !this.canOfferReminderGuide() || subscription.guideSeen(owner)) return;
+      this.readingReminderGuide = true;
+      try {
+        const status = await ownerSession.reminderStatus();
+        if (!this.canOfferReminderGuide() || owner !== store.ownerIdentity()?.id ||
+            !status.enabled || !status.templateId || subscription.guideSeen(owner)) return;
+        subscription.markGuideSeen(owner);
+        if (status.quota > 0) return;
+        this.reminderGuideOwner = owner;
+        this.setData({
+          reminderGuide: { templateId: status.templateId, mock: status.mode === 'mock', testable: status.testable === true },
+          reminderGuideBusy: false,
+          reminderGuideDone: false,
+          reminderGuideFeedback: '',
+        });
+      } catch {
+        // A failed background check can be retried without interrupting the owner's work.
+      } finally {
+        this.readingReminderGuide = false;
+      }
+    },
+    canOfferReminderGuide() {
+      return !this.unloaded && this.shown && this.data.ready && this.data.activeTab === 'home' && store.remindersEnabled();
+    },
+    dismissReminderGuide() {
+      if (!this.data.reminderGuideBusy) this.setData({ reminderGuide: null });
+    },
+    blockReminderScroll() {},
+    async enableReminderGuide() {
+      const { reminderGuide: guide, reminderGuideBusy, reminderGuideDone } = this.data;
+      const owner = this.reminderGuideOwner;
+      const current = () => !this.unloaded && store.remindersEnabled() && owner === store.ownerIdentity()?.id;
+      if (!guide || reminderGuideBusy || reminderGuideDone || !current()) return;
+      this.setData({ reminderGuideBusy: true, reminderGuideFeedback: '' });
+      try {
+        if (!guide.mock) await subscription.requestConsent(guide.templateId);
+        if (!current()) return;
+        await subscription.record(owner, guide.templateId);
+        if (!current()) return;
+        if (!guide.testable) {
+          this.setData({ reminderGuide: null });
+          wx.showToast({ title: '已开启一次采购提醒', icon: 'none' });
+          return;
+        }
+        this.setData({ reminderGuideFeedback: '正在检查采购事项…' });
+        let feedback;
+        try {
+          const { result } = await ownerSession.testReminder();
+          feedback = subscription.testFeedback(result, guide.mock);
+        } catch (error) {
+          feedback = `授权已登记。测试检查未完成。${error.message || '可从「我的 → 采购提醒」再检查。'}`;
+        }
+        if (current()) this.setData({ reminderGuideDone: true, reminderGuideFeedback: feedback });
+      } catch (error) {
+        if (current()) this.setData({ reminderGuideFeedback: error.message || '授权请求失败，请稍后重试' });
+      } finally {
+        if (!this.unloaded) this.setData({ reminderGuideBusy: false });
+      }
     },
     profile() {
       return this.selectComponent?.('#owner-profile');
@@ -133,6 +208,7 @@ Page(
           }
           // The native scroll views stay mounted. A burst of taps shares validation.
           if (!this.lastRead || Date.now() - this.lastRead >= 1500) void this.refresh();
+          if (tab === 'home') void this.offerReminderGuide();
         },
       );
     },
