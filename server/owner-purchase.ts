@@ -1,3 +1,5 @@
+import { staffReminderStatus } from './owner-reminders';
+import type { OwnerWechat } from './owner-wechat';
 import express, { type Express, type Request, type Router } from 'express';
 import type { PoolClient } from 'pg';
 import sharp from 'sharp';
@@ -203,7 +205,7 @@ async function recordFeedback(
   );
 }
 
-export function staffOwnerPurchaseRoutes(app: Express) {
+export function staffOwnerPurchaseRoutes(app: Express, wechat?: OwnerWechat) {
   const prefix = '/api/owner-purchases';
   app.get(prefix, async (req: AuthRequest, res) => {
     const actor = req.actor!;
@@ -232,14 +234,16 @@ export function staffOwnerPurchaseRoutes(app: Express) {
     const actor = req.actor!,
       project = id.parse(req.params.projectId),
       purchase = id.parse(req.params.purchaseId);
-    const { item, enabled } = await transaction(async (c) => {
+    const { item, enabled, reminder } = await transaction(async (c) => {
       const scope = await staffScope(c, actor, project);
       if (!scope?.can_edit) throw new ApiError(403, '无此项目采购协同权限');
       const item = await staffPurchase(c, actor.workspaceId, project, purchase);
       if (!item) throw new ApiError(404, '采购尚未保存或已移除');
-      return { item, enabled: scope.service_enabled };
+      const reminder = await staffReminderStatus(c, wechat, actor.workspaceId, project, purchase,
+        scope.service_enabled && item.published && !item.complete && !item.bought);
+      return { item, enabled: scope.service_enabled, reminder };
     });
-    res.json({ item, enabled });
+    res.json({ item: reminder ? { ...item, reminder } : item, enabled });
   });
   app.get(itemRoute + '/photo/:photoId', async (req: AuthRequest, res) => {
     const actor = req.actor!;

@@ -1,5 +1,5 @@
 const { withUi } = require('../../ui-tuning');
-const { startPreview, routes, showPolicy } = require('../../preview');
+const { startPreview, routes, showPolicy, reminderProjectId, reminderQuery } = require('../../preview');
 const { begin, beginVerified, modes } = require('../../fixture-store');
 const ownerSession = require('../../owner-session');
 const unified = require('../../../lib/unified-login');
@@ -20,6 +20,7 @@ Page(
       inviteReady: false,
       privacyVisible: false,
       invite: '',
+      reminderProject: '',
       unified: false,
       roles: [],
       discoveredRoles: [],
@@ -38,7 +39,7 @@ Page(
           typeof options.invite === 'string' && invitePattern.test(options.invite)
             ? options.invite
             : '';
-        this.setData({ unified: true, formal: true, live: ownerSession.enabled(), invite });
+        this.setData({ unified: true, formal: true, live: ownerSession.enabled(), invite, reminderProject: reminderProjectId(options.reminderProject) });
         void this.restoreUnified(options);
         return;
       }
@@ -84,7 +85,7 @@ Page(
           return true;
         };
         if (!this.data.invite) {
-          const attempts =
+          const attempts = this.data.reminderProject ? [owner] :
             wx.getStorageSync(unified.lastRole) === 'owner' ? [owner, employee] : [employee, owner];
           for (const attempt of attempts) {
             try {
@@ -105,7 +106,8 @@ Page(
       wx.setStorageSync(unified.lastRole, 'owner');
       const app = getApp();
       if (app.engine) app.engine.active = false;
-      await call('redirectTo', { url: routes.home });
+      const project = this.data.reminderProject;
+      await call('redirectTo', { url: project ? routes.purchases + reminderQuery(project) : routes.home });
     },
     async discover(explicitSwitch = false, forceBind = false) {
       const { data } = await unified.exchange('discover');
@@ -123,6 +125,9 @@ Page(
         });
       } else if (this.data.invite && !roles.includes('owner') && data.ownerBinding) {
         this.setData({ binding: 'owner', inviteDraft: this.data.invite });
+      } else if (this.data.reminderProject) {
+        if (roles.includes('owner')) await this.enterRole('owner');
+        else this.setData({ binding: 'owner' });
       } else if (roles.length === 2) {
         this.setData({ roles });
       } else if (roles.length === 1 && !explicitSwitch) {

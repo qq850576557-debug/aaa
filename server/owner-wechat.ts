@@ -1,4 +1,5 @@
 import { ApiError } from './store';
+import type { NoticeOutcome, ReminderMessage } from './owner-reminder-message';
 
 const host = 'https://api.weixin.qq.com';
 async function wechatJson(http: typeof fetch, url: URL, body?: object) {
@@ -42,7 +43,9 @@ export async function wechatOpenId(appId: string, secret: string, code: string, 
 
 export type OwnerWechat = {
   appId: string;
+  openId?(code: string): Promise<string>;
   phone?(phoneCode: string): Promise<string>;
+  sendReminder?(openid: string, template: string, message: ReminderMessage, trial: boolean): Promise<NoticeOutcome>;
   verify(loginCode: string, phoneCode: string): Promise<{ openid: string; phone: string }>;
 };
 
@@ -86,7 +89,25 @@ export function officialOwnerWechat(appId: string, secret: string, http = fetch)
   }
   return {
     appId,
+    openId: (code) => wechatOpenId(appId, secret, code, http),
     phone,
+    async sendReminder(openid, template, message, trial) {
+      const url = new URL(host + '/cgi-bin/message/subscribe/send');
+      try { url.searchParams.set('access_token', await accessToken()); }
+      catch { return { state: 'failed', reason: 'token_unavailable' }; }
+      try {
+        const result = await wechatJson(http, url, {
+          touser: openid, template_id: template, ...message,
+          miniprogram_state: trial ? 'trial' : 'formal', lang: 'zh_CN',
+        });
+        if (result?.errcode === 0) return { state: 'sent', reason: '' };
+        if (result?.errcode === 40001 || result?.errcode === 42001) cached = undefined;
+        if (!Number.isInteger(result?.errcode)) return { state: 'unknown', reason: 'transport_unknown' };
+        return { state: 'failed', reason: result.errcode === 43101 ? 'wx_no_authorization' : 'wx_rejected' };
+      } catch {
+        return { state: 'unknown', reason: 'transport_unknown' };
+      }
+    },
     async verify(loginCode, phoneCode) {
       const openid = await wechatOpenId(appId, secret, loginCode, http);
       return { openid, phone: await phone(phoneCode) };

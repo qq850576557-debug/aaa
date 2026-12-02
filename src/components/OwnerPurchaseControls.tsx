@@ -306,6 +306,16 @@ export function OwnerPurchaseFeedback({
               {item.returnReason && <p>对外说明 {item.returnReason}</p>}
             </div>
           )}
+          {item.reminder && !statusChange && (
+            <small className="owner-purchase-reminder-status">
+              采购提醒{item.reminder.simulated ? '（模拟）' : ''} · {
+                ([['pending', '待发送'], ['sent', '已发送'], ['unauthorized', '未授权'], ['failed', '发送失败']] as const)
+                  .filter(([key]) => item.reminder!.counts[key] > 0)
+                  .map(([key, label]) => label + ' ' + item.reminder!.counts[key] + ' 人')
+                  .join(' · ') || '暂无有效业主授权'
+              }
+            </small>
+          )}
           {item.published && !statusChange && (
             <div className="owner-purchase-actions">
               {!item.complete && (

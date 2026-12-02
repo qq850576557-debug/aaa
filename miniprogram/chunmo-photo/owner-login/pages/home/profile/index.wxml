@@ -58,6 +58,9 @@
           </button>
         </view>
       </block>
+      <button wx:if="{{remindersEnabled}}" class="portal-row" bindtap="openReminders" hover-class="row-pressed">
+        <text>采购提醒</text><view class="portal-arrow" aria-hidden="{{true}}"></view>
+      </button>
       <button
         class="portal-row"
         data-title="用户服务协议"

@@ -129,6 +129,18 @@ fi
 v21=0
 if [[ ${1:-} == --v21 ]]; then v21=1; shift; fi
 pin=${1:-}
+reminder_mode=
+reminder_members=
+if [[ ${1:-} == --reminders || ${1:-} == --reminders-trial ]]; then
+  reminder_mode=mock
+  if [[ $1 == --reminders-trial ]]; then reminder_mode=trial; fi
+  reminder_members=${2:-}
+  [[ $reminder_members =~ ^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}(,[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12})*$ ]] ||
+    fail '请提供经确认的测试业主 UUID（可用英文逗号分隔）'
+  shift 2
+  pin=${1:-}
+  v21=1
+fi
 [[ $# == 1 && $pin =~ ^[a-f0-9]{40}$ ]] || fail '请提供已审核的完整 Git SHA'
 git -C "$repo" merge-base --is-ancestor 69af2ffbc5060e1a7c32336b02d7aea6bfcb06e6 "$pin" ||
   fail '提交缺少已审核的基础版本'
@@ -140,7 +152,10 @@ if [[ -e $pointer || -L $pointer ]]; then
   [[ $marker_path =~ ^/opt/chunmo-owner-test/build\.[a-zA-Z0-9]+$ && $current_release =~ ^[a-f0-9]{40}$ && $current_release != "$base_release" ]] ||
     fail '测试服务的工作目录或版本无效'
   [[ $(cat "$marker_path/.verified-build") == "$current_release" ]] || fail '测试站运行版本与构建标记不一致'
-  if [[ $current_release == "$pin" ]]; then
+  if [[ $current_release == "$pin" ]] &&
+    { [[ ! $reminder_mode ]] ||
+      { grep -Fxq "Environment=CHUNMO_OWNER_REMINDER_MODE=$reminder_mode" "$unit" &&
+        grep -Fxq "Environment=CHUNMO_OWNER_REMINDER_TEST_MEMBERS=$reminder_members" "$unit"; }; }; then
     printf 'PASS 测试站已运行 %s\n下载 %s/chunmo-owner-test.zip\n' "$pin" "$test_origin"
     exit 0
   fi
@@ -153,8 +168,14 @@ systemctl is-active --quiet chunmo-owner-test-pg.service
 systemctl is-active --quiet chunmo-owner-test-api.service
 [[ $(sql -Atc "SELECT current_database() || ':' || current_user || ':' || current_setting('port')") == chunmo_test:chunmo_ownerpg:5441 ]] ||
   fail '数据库身份未通过测试环境校验'
-[[ $(sql -Atc "SELECT count(*) FROM schema_migration WHERE name NOT IN ('019_employee_wechat.sql','019_employee_wechat_grants.sql','020_owner_design.sql','020_owner_design_grants.sql','021_account_retirement.sql','022_owner_purchase_status.sql','023_owner_purchase_transitions.sql')") == 15 ]] ||
+[[ $(sql -Atc "SELECT count(*) FROM schema_migration WHERE name NOT IN ('019_employee_wechat.sql','019_employee_wechat_grants.sql','020_owner_design.sql','020_owner_design_grants.sql','021_account_retirement.sql','022_owner_purchase_status.sql','023_owner_purchase_transitions.sql','024_owner_purchase_reminders.sql')") == 15 ]] ||
   fail '隔离库基础迁移数量与预期不同'
+if [[ $reminder_mode ]]; then
+  sql -At -v reminder_members="$reminder_members" -f - <<'SQL' | grep -Fxq t || fail '测试业主编号不存在或没有可访问的测试住宅'
+SELECT NOT EXISTS (SELECT 1 FROM unnest(string_to_array(:'reminder_members', ',')::uuid[]) AS selected(id)
+  WHERE NOT EXISTS (SELECT 1 FROM owner_portal.available_project WHERE member_id=selected.id));
+SQL
+fi
 test_db_bytes=$(sql -Atc 'SELECT pg_database_size(current_database())')
 [[ $test_db_bytes =~ ^[0-9]+$ ]] || fail '无法核对测试备份大小'
 conf_kib=$(df -Pk "$conf" | awk 'NR==2 {print $4}')
@@ -228,7 +249,7 @@ else
   PYTHONDONTWRITEBYTECODE=1 python3 "$upgrade/source/deploy/owner-test/package.py" "$repo" "$job" "$job/chunmo-owner-test.zip"
 fi
 chmod 0644 "$job/chunmo-owner-test.zip"
-python3 - "$job" "$upgrade" "$v21" <<'PY'
+python3 - "$job" "$upgrade" "$v21" "$reminder_mode" "$reminder_members" <<'PY'
 from pathlib import Path
 import re, sys
 job = sys.argv[1]
@@ -244,6 +265,12 @@ if sys.argv[3] == '1':
         assert re.findall(r'^Environment='+key+r'=.*$',unit,re.M) in ([], [flag])
         if flag not in unit:
             unit = unit.replace('WorkingDirectory='+job,'WorkingDirectory='+job+'\n'+flag)
+if sys.argv[4]:
+    mode, members = sys.argv[4:6]
+    unit = re.sub(r'^Environment=CHUNMO_OWNER_REMINDER_(MODE|TEST_MEMBERS)=.*\n', '', unit, flags=re.M)
+    unit = unit.replace('WorkingDirectory='+job,
+        'WorkingDirectory='+job+'\nEnvironment=CHUNMO_OWNER_REMINDER_MODE='+mode+
+        '\nEnvironment=CHUNMO_OWNER_REMINDER_TEST_MEMBERS='+members)
 (state/'api.after').write_text(unit)
 nginx = (state/'nginx.before').read_text()
 assert nginx.count(old)==2
@@ -427,6 +454,38 @@ SQL
       fail '测试库 023 共享状态规则或角色权限检查失败'
   fi
 fi
+if [[ $reminder_mode ]]; then
+  reminder_sql="$job/server/proposed/024_owner_purchase_reminders.sql"
+  reminder_sha=0e996faf5fe5cfe3aa2b174654192d2f54a0b1799d3f000d7b0190fe0b2c67f9
+  [[ $(sha256sum "$reminder_sql" | awk '{print $1}') == "$reminder_sha" ]] ||
+    fail '测试库 024 文件校验失败'
+  {
+    printf "SET LOCAL lock_timeout='3s'; SET LOCAL statement_timeout='30s'; SELECT pg_advisory_xact_lock(62109684);\n"
+    cat <<'SQL'
+SELECT EXISTS (SELECT 1 FROM schema_migration WHERE name='024_owner_purchase_reminders.sql') AS installed,
+       NOT EXISTS (SELECT 1 FROM schema_migration WHERE name='024_owner_purchase_reminders.sql' AND checksum<>:'reminder_sha') AS exact
+\gset
+\if :exact
+\if :installed
+\else
+SQL
+    cat "$reminder_sql"
+    printf "INSERT INTO schema_migration(name,checksum) VALUES('024_owner_purchase_reminders.sql', :'reminder_sha');\n"
+    cat <<'SQL'
+\endif
+\else
+DO $$BEGIN RAISE EXCEPTION '024 校验值不一致'; END$$;
+\endif
+SQL
+  } | sql --single-transaction -v staff_role=chunmo_app -v owner_role=owner_runtime \
+      -v backup_role=chunmo_ownerpg -v reminder_sha="$reminder_sha" -f -
+  [[ $(sql -Atc "SELECT has_function_privilege('owner_runtime','owner_portal.reminder_consent(text,text,text,text,text,text,jsonb)','EXECUTE')
+      AND has_function_privilege('owner_runtime','owner_portal.reminder_quota(text,text,text,text)','EXECUTE')
+      AND NOT has_table_privilege('owner_runtime','owner_portal.reminder_grant','SELECT,INSERT,UPDATE,DELETE')
+      AND NOT has_table_privilege('owner_runtime','owner_portal.reminder_item','SELECT,INSERT,UPDATE,DELETE')
+      AND has_column_privilege('chunmo_app','owner_portal.reminder_grant','recipient','UPDATE')") == t ]] ||
+    fail '测试库 024 角色隔离校验失败'
+fi
 cmp -s "$nginx" "$upgrade/nginx.before"
 cmp -s "$unit" "$upgrade/api.before"
 switched_api=0
@@ -463,7 +522,11 @@ fi
 [[ $(curl -sS --max-time 10 -o /dev/null -w '%{http_code}' "$test_origin/api/mini-owner/v1/projects/test/purchases") == 401 ]]
 curl -fsS --max-time 20 "$test_origin/chunmo-owner-test.zip" -o "$upgrade/download.zip"
 cmp "$job/chunmo-owner-test.zip" "$upgrade/download.zip"
+if [[ $reminder_mode ]]; then
+  curl -fsS --max-time 10 "$test_origin/api/health" | python3 -c     'import json,sys; assert json.load(sys.stdin)["capabilities"]["ownerPurchaseReminders"]==sys.argv[1]' "$reminder_mode"
+fi
 smoke_flags=(--upgrade)
+if [[ $reminder_mode ]]; then smoke_flags+=(--prompt-password); fi
 if (( v21 )); then smoke_flags+=(--design); fi
 PYTHONDONTWRITEBYTECODE=1 python3 "$upgrade/source/deploy/owner-test/smoke.py" "$state/login.txt" "${smoke_flags[@]}"
 [[ $(health https://chmsj.cn production) == "$prod" ]]

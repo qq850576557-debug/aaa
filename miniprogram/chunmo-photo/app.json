@@ -17,7 +17,7 @@
     "owner-login/pages/design/index"
   ],
   "subPackages": [
-    { "root": "owner-login/pages/home", "pages": ["index"] }
+    { "root": "owner-login/pages/home", "pages": ["index", "reminders/index"] }
   ],
   "preloadRule": {
     "owner-login/pages/welcome/index": {

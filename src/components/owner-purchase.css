@@ -121,3 +121,9 @@ dialog.modal.purchase-editor[open]:has(.purchase-visibility-row) {
   object-fit: contain;
   border-radius: 10px;
 }
+
+.owner-purchase-reminder-status {
+  display: block;
+  color: var(--cm-muted, #59695f);
+  overflow-wrap: anywhere;
+}

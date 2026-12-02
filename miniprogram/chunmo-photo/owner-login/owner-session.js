@@ -129,6 +129,12 @@ function projectDesign(project) {
   return request('/projects/' + encodeURIComponent(project) + '/design','GET',undefined,token);
 }
 
+function reminderRequest(subpath = '', body) {
+  const token = enabled() && wx.getStorageSync(storageKey);
+  if (!token) return Promise.reject(new SessionError('业主登录已失效', 401));
+  return request('/purchase-reminders' + subpath, body ? 'POST' : 'GET', body, token);
+}
+
 const photo = (project, id, imageId) =>
   purchaseRequest(
     project,
@@ -149,6 +155,8 @@ module.exports = {
   logout,
   purchases,
   projectDesign,
+  reminderStatus: () => reminderRequest(),
+  recordReminder: (code, templateId) => reminderRequest('/consent', { code, templateId }),
   feedback,
   photo,
 };

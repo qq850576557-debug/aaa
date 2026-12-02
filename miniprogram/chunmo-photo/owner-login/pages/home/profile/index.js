@@ -29,6 +29,7 @@ const profile = withUi('profile', {
     maxZoom: avatar.MAX_ZOOM,
     design: {},
     designLoading: false,
+    remindersEnabled: false,
   },
   onLoad() {
     if (!store.open(this)) return;
@@ -52,6 +53,7 @@ const profile = withUi('profile', {
         project,
         projects,
         switchOpen: projects.length > 1 && this.data.switchOpen,
+        remindersEnabled: store.remindersEnabled(),
         loading: false,
         error: '',
       });
@@ -148,6 +150,9 @@ const profile = withUi('profile', {
     } catch (error) {
       wx.showToast({ title: error.message, icon: 'none' });
     }
+  },
+  openReminders() {
+    if (store.remindersEnabled()) wx.navigateTo({ url: routes.reminders });
   },
   showPolicy,
   logOut() {

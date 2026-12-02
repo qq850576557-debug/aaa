@@ -101,7 +101,7 @@ function begin(mode = 'review', now = Date.now()) {
   return true;
 }
 
-function beginVerified({ owner, projects, purchasesEnabled }, preserve = false) {
+function beginVerified({ owner, projects, purchasesEnabled, remindersEnabled = false }, preserve = false) {
   if (!owner?.id || !Array.isArray(projects) || !projects.length)
     throw Object.assign(Error('暂无访问授权，请联系春茉'), { statusCode: 403 });
   const sameOwner = session?.owner.id === owner.id;
@@ -125,6 +125,7 @@ function beginVerified({ owner, projects, purchasesEnabled }, preserve = false) 
     purchaseReads: new Map(),
     pendingFeedback: sameOwner ? session.pendingFeedback : new Map(),
     purchasesEnabled: purchasesEnabled === true,
+    remindersEnabled: remindersEnabled === true,
     today: dateAt(0, Date.now()),
     offline: false,
     verified: true,
@@ -352,6 +353,7 @@ module.exports = {
   begin,
   beginVerified,
   isVerified,
+  remindersEnabled: () => session?.verified === true && session.remindersEnabled === true,
   watchScope,
   refreshVerified,
   refreshPurchases,

@@ -1,5 +1,6 @@
 """Check the synthetic founder and authorized route on the test HTTPS origin."""
 from http.cookiejar import CookieJar
+from getpass import getpass
 import json
 from pathlib import Path
 import re
@@ -25,7 +26,8 @@ def api(path, body=None):
 
 
 try:
-    assert api("/auth/login", {"login": "owner-test-admin", "password": value.group(1)})["ok"] is True
+    password = getpass("请输入测试站 owner-test-admin 的当前密码（不回显）：") if "--prompt-password" in sys.argv[2:] else value.group(1)
+    assert api("/auth/login", {"login": "owner-test-admin", "password": password})["ok"] is True
     assert api("/auth/session")["user"]["owner"] is True
     projects = api("/workspace")["data"]["projects"]
     if "--upgrade" in sys.argv[2:]:

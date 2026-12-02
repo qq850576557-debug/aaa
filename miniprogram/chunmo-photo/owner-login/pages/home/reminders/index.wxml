@@ -1,0 +1,14 @@
+<import src="../../../portal.wxml" />
+<view wx:if="{{ready}}" class="portal" style="padding-top: {{statusTop + 44}}px">
+  <view class="portal-wrap">
+    <template is="navigation" data="{{title: '采购提醒'}}" />
+    <template is="load-state" data="{{error: error, loading: loading}}" />
+    <view wx:if="{{templateId}}" class="portal-card reminder-card">
+      <text>授权一次，可接收一条采购提醒。距截止日期 15 天内的待采购事项按住宅合并提醒。</text>
+      <text class="reminder-quota">可用次数 {{quota}}</text>
+      <button wx:if="{{!mock}}" class="reminder-cta" bindtap="subscribe" disabled="{{busy}}">订阅一次提醒</button>
+      <button wx:if="{{mock}}" class="reminder-cta" bindtap="simulate" disabled="{{busy}}">模拟一次授权</button>
+      <spring-notice wx:if="{{feedback}}" text="{{feedback}}" />
+    </view>
+  </view>
+</view>

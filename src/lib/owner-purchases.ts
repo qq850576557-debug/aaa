@@ -21,6 +21,7 @@ export type OwnerPurchaseItem = OwnerFeedback & {
   feedbackAt?: string;
   imageId?: string | null;
   returnReason?: string;
+  reminder?: { counts: Record<'pending' | 'sent' | 'unauthorized' | 'failed', number>; simulated: boolean };
 };
 export type OwnerPurchaseIndex = {
   projects: OwnerPurchaseProject[];

@@ -1,7 +1,10 @@
 import { migrateEmployeeWechatTest } from '../deploy/owner-release/migrate-019-test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { randomUUID } from 'node:crypto';
+import { createHmac, randomUUID } from 'node:crypto';
+import { purchaseReminderTemplate, reminderSettings } from './owner-reminder-settings';
+import { runPurchaseReminders } from './owner-reminder-worker';
+import type { ReminderMessage } from './owner-reminder-message';
 import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -22,10 +25,21 @@ import { passwordHash } from './auth';
 import { emptyData, newProject, plus } from '../src/lib/model';
 import { emptyHistory } from '../src/lib/history';
 
+test('reminders default off and test modes require explicit designated owners', () => {
+  const ownerFlags = { CHUNMO_OWNER_PORTAL_ENABLED:'1', CHUNMO_OWNER_PURCHASE_ENABLED:'1' };
+  assert.equal(reminderSettings({ ...ownerFlags, APP_ENV:'production' }), undefined);
+  assert.equal(reminderSettings({ ...ownerFlags, APP_ENV:'production', CHUNMO_OWNER_REMINDER_MODE:'mock' }), undefined);
+  assert.equal(reminderSettings({ ...ownerFlags, APP_ENV:'test', CHUNMO_OWNER_REMINDER_MODE:'live' }), undefined);
+  assert.equal(reminderSettings({ ...ownerFlags, APP_ENV:'test', CHUNMO_OWNER_REMINDER_MODE:'trial' }), undefined);
+  assert.equal(reminderSettings({ ...ownerFlags, APP_ENV:'test', CHUNMO_OWNER_REMINDER_MODE:'trial',
+    CHUNMO_OWNER_REMINDER_TEST_MEMBERS:'5e7886b8-700d-4e36-8aec-8f91e26163d8' })?.mode, 'trial');
+});
+
 test('official adapter binds the verified phone to the configured app and never accepts a client phone', async () => {
   const appId = 'wx1111111111111111';
   const seen: string[] = [];
   let wrongApp = false;
+  let providerFailure: number | 'timeout' = 0;
   const verifier = officialOwnerWechat(appId, 'isolated-example', async (input, init) => {
     const url = new URL(String(input));
     assert.equal(url.origin, 'https://api.weixin.qq.com');
@@ -37,6 +51,15 @@ test('official adapter binds the verified phone to the configured app and never 
     }
     if (url.pathname === '/cgi-bin/stable_token')
       return Response.json({ access_token: 'provider-token', expires_in: 7200 });
+    if (url.pathname === '/cgi-bin/message/subscribe/send') {
+      assert.equal(url.searchParams.get('access_token'), 'provider-token');
+      const body = JSON.parse(String(init?.body));
+      assert.equal(body.touser, 'isolated_wx');
+      assert.equal(body.miniprogram_state, 'trial');
+      assert.equal(body.template_id, purchaseReminderTemplate);
+      if (providerFailure === 'timeout') throw Error('simulated timeout');
+      return Response.json({ errcode: providerFailure });
+    }
     assert.equal(url.pathname, '/wxa/business/getuserphonenumber');
     assert.deepEqual(JSON.parse(String(init?.body)), { code: 'phone-code' });
     return Response.json({
@@ -54,6 +77,15 @@ test('official adapter binds the verified phone to the configured app and never 
   });
   wrongApp = true;
   await assert.rejects(() => verifier.verify('login-code', 'phone-code'), /无法验证/);
+  const notice = { page:'owner-login/pages/purchases/index', data: {
+    thing4:{value:'住宅'},thing2:{value:'地板'},time10:{value:'2026年12月18日'},
+    phrase12:{value:'待采购'},thing5:{value:'共1项'},
+  } };
+  assert.deepEqual(await verifier.sendReminder!('isolated_wx',purchaseReminderTemplate,notice,true),{state:'sent',reason:''});
+  providerFailure=43101;
+  assert.deepEqual(await verifier.sendReminder!('isolated_wx',purchaseReminderTemplate,notice,true),{state:'failed',reason:'wx_no_authorization'});
+  providerFailure='timeout';
+  assert.deepEqual(await verifier.sendReminder!('isolated_wx',purchaseReminderTemplate,notice,true),{state:'unknown',reason:'transport_unknown'});
   assert.equal(seen.filter((item) => item === '/cgi-bin/stable_token').length, 1);
 });
 
@@ -246,6 +278,10 @@ test('real PostgreSQL roles, employee CSRF, invitation, two households, revocati
     '021_account_retirement.sql',
     hash(retirement),
   ]);
+  const reminderMigration = await readFile('server/proposed/024_owner_purchase_reminders.sql','utf8');
+  assert.ok((await readFile('deploy/owner-test/upgrade-purchases.sh','utf8')).includes('reminder_sha=' + hash(reminderMigration)));
+  await admin.query(reminderMigration.replaceAll(':"staff_role"',staff.username)
+    .replaceAll(':"owner_role"',ownerDb.username).replaceAll(':"backup_role"','owner_photo_backup'));
   await admin.query('GRANT INSERT,UPDATE ON account_avatar TO ' + staff.username);
   await admin.query(
     'GRANT SELECT,DELETE ON material_operator,assessment_recorder TO ' + staff.username,
@@ -2789,4 +2825,208 @@ test('real PostgreSQL roles, employee CSRF, invitation, two households, revocati
       assert.notEqual(again.body.owner.id, id);
     },
   );
+  await t.test('subscription receipts, Shanghai scheduling and durable delivery are isolated by owner and residence', async () => {
+    const workspace = 'subscription-test';
+    const appId = 'wx1111111111111111';
+    const template = purchaseReminderTemplate;
+    const [alice, bob, outsider] = [randomUUID(),randomUUID(),randomUUID()];
+    const chosen = [alice,bob];
+    const day = '2026-12-15';
+    const schedule = new Date(day + 'T01:00:00Z');
+    const dayBefore = new Date(day + 'T00:59:59Z');
+    const modes = { mode: 'mock' as const, template, appId, testMembers: chosen, key: process.env.CHUNMO_OWNER_DATA_KEY! };
+    const hmac = (purpose: string, ...rest: string[]) => createHmac('sha256', Buffer.from(modes.key, 'hex'))
+      .update(JSON.stringify([purpose,...rest])).digest('hex');
+    const household1 = { ...newProject(), id: 'home-test-1', name: '超长住宅项目名称春茉测试项目十二月份装修联调', start: day, end: plus(day, 31) };
+    const household2 = { ...newProject(), id: 'home-test-2', name: '隔离住宅乙', start: day, end: plus(day, 31) };
+    const purchase = (id: string, projectId: string, offset: number, status = '待采购') =>
+      ({ id, projectId, name: id === 'boundary' ? '加长待办采购物品用于验证订阅合并产出实际显示' : id,
+        due: plus(day, offset), taskId: '', leadDays: 0, owner: '', notes: '', status });
+    const purchases = [
+      purchase('boundary', household1.id, 15), purchase('inside', household1.id, 13),
+      purchase('outside', household1.id, 16), purchase('overdue', household1.id, -1),
+      purchase('hidden', household1.id, 10), purchase('ordered', household1.id, 8, '已下单'),
+      purchase('arrived', household1.id, 8, '已到货'), purchase('cancelled', household1.id, 8),
+      purchase('legacy-cancelled', household1.id, 8, '已取消'),
+      purchase('second-home', household2.id, 15),
+    ];
+    const adminToken = 'e7'.repeat(32), aliceToken = 'a7'.repeat(32), bobToken = 'b7'.repeat(32), outsiderToken = 'c7'.repeat(32);
+    const seed = await admin.connect();
+    try {
+      await seed.query('BEGIN');
+      await seed.query('INSERT INTO cloud_workspace VALUES($1,$2,$3)', [workspace,'采购订阅测试','subscribe-admin']);
+      await seed.query(`INSERT INTO account(id,workspace_id,login,password_hash,role)
+        VALUES('subscribe-admin',$1,'subscribe-admin','unused','owner')`, [workspace]);
+      await seed.query(`INSERT INTO workspace_state VALUES($1,0,$2,$3)`, [workspace,
+        { ...emptyData(), projects: [household1, household2], purchases: purchases.filter((p) => !p.id.includes('cancelled')) },emptyHistory()]);
+      await seed.query("INSERT INTO auth_session(token_hash,account_id,expires_at) VALUES($1,'subscribe-admin',now()+interval '1 day')", [hash(adminToken)]);
+      for(const house of [household1,household2]){
+        await seed.query('INSERT INTO project VALUES($1,$2,$3)', [workspace,house.id,house]);
+        await seed.query('INSERT INTO owner_portal.project_service VALUES($1,$2,true)', [workspace,house.id]);
+      }
+      for(const [index, member, identity, session] of [
+        ['1',alice,'open-alice',aliceToken], ['2',bob,'open-bob',bobToken], ['3',outsider,'open-outsider',outsiderToken],
+      ]) {
+        await seed.query(`INSERT INTO owner_portal.member(id,workspace_id,label,phone_digest,phone_suffix,phone_sealed,identity_digest,app_id,bound_at)
+          VALUES($1,$2,$3,$4,$5,'{}',$6,$7,clock_timestamp())`, [member,workspace,identity,hmac('phone-test',index),'000'+index,hmac('wechat',appId,identity),appId]);
+        await seed.query("INSERT INTO owner_portal.session VALUES($1,$2,now()+interval '1 day')",[hmac('session',session),member]);
+      }
+      for(const [member, house] of [[alice,household1.id],[alice,household2.id],[bob,household1.id],[outsider,household1.id]])
+        await seed.query('INSERT INTO owner_portal.project_grant(workspace_id,project_id,member_id) VALUES($1,$2,$3)',[workspace,house,member]);
+      for(const p of purchases) {
+        if(p.id !== 'cancelled') await seed.query('INSERT INTO purchase VALUES($1,$2,$3,NULL,$4)',[workspace,p.id,p.projectId,p]);
+        await seed.query(`INSERT INTO owner_portal.purchase_collaboration(workspace_id,project_id,purchase_id,
+          responsibility,published,title,description,specification,quantity,reference)
+          VALUES($1,$2,$3,'owner',$4,$5,'','','','')`, [workspace,p.projectId,p.id,p.id !== 'hidden',p.name]);
+      }
+      await seed.query('COMMIT');
+    } catch(error) {
+      await seed.query('ROLLBACK');
+      throw error;
+    } finally { seed.release(); }
+    await assert.rejects(() => runtime.query('SELECT recipient FROM owner_portal.reminder_grant'), (e: any) => e.code === '42501');
+    await assert.rejects(() => runtime.query('SELECT * FROM owner_portal.reminder_item'), (e: any) => e.code === '42501');
+    await assert.rejects(() => runtime.query("UPDATE owner_portal.reminder_attempt SET state='sent'"), (e: any) => e.code === '42501');
+
+    process.env.CHUNMO_OWNER_REMINDER_MODE='mock';
+    process.env.CHUNMO_OWNER_REMINDER_TEST_MEMBERS=chosen.join(',');
+    const releaseApp = createApp({ unifiedLogin: false, ownerPortal: { db: runtime, key: modes.key, wechat: {
+      appId,
+      async openId(value) { return value.startsWith('bob') ? 'open-bob' : 'open-alice'; },
+      async verify() { throw Error('unused'); },
+    } } });
+    if (process.env.CHUNMO_V21_SCREENSHOTS) releaseApp.use(express.static('dist'));
+    const releaseServer = releaseApp.listen(0,'127.0.0.1');
+    await once(releaseServer,'listening');
+    const here = 'http://127.0.0.1:' + (releaseServer.address() as {port: number}).port;
+    const saved = config.APP_ORIGIN;
+    config.APP_ORIGIN = here;
+    try {
+      const ownerApi = async (path: string, token: string, body?: object, referer = true) => {
+        const response = await fetch(here + '/api/mini-owner/v1' + path, {
+          method: body ? 'POST' : 'GET',
+          headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json',
+            ...(referer && { Referer: 'https://servicewechat.com/' + appId + '/0/page-frame.html' })},
+          ...(body && { body: JSON.stringify(body) }),
+        });
+        return { status: response.status, body: await response.json() };
+      };
+      const scope = '/purchase-reminders';
+      assert.equal((await ownerApi(scope,'no')).status,401);
+      assert.equal((await ownerApi(scope,aliceToken,undefined,false)).status,403);
+      assert.deepEqual((await ownerApi(scope,outsiderToken)).body,{ enabled:false });
+      assert.equal((await ownerApi('/projects/'+household2.id+'/purchases',bobToken)).status,404);
+      const consent = (token: string, code: string, templateId = template) =>
+        ownerApi(scope + '/consent',token,{ code,templateId });
+      assert.equal((await consent(aliceToken,'alice-1','wrong-template')).status,400);
+      assert.equal((await consent(aliceToken,'bob-wrong-identity')).status,409);
+      const sent: { openid: string; message: ReminderMessage }[] = [];
+      const worker = { ...modes, sender: async (openid: string, _template: string, message: ReminderMessage) => {
+        sent.push({ openid,message });
+        return { state:'sent',reason:'' } as const;
+      } };
+      assert.equal((await runPurchaseReminders(pool,worker,dayBefore)).unauthorized,0);
+      const initial = await runPurchaseReminders(pool,worker,schedule,true);
+      assert.equal(initial.unauthorized,3);
+      assert.equal(sent.length,0);
+      assert.deepEqual((await admin.query("SELECT DISTINCT reason FROM owner_portal.reminder_item")).rows,[{reason:'not_authorized'}]);
+      assert.equal((await consent(aliceToken,'alice-1')).body.quota,1);
+      assert.equal((await consent(aliceToken,'alice-1')).body.quota,1);
+      assert.equal((await consent(outsiderToken,'outsider-1')).status,404);
+      const envelope = (await admin.query("SELECT recipient FROM owner_portal.reminder_grant WHERE member_id=$1",[alice])).rows[0].recipient;
+      assert.ok(envelope.iv && envelope.tag && !JSON.stringify(envelope).includes('open-alice'));
+
+      let release: () => void;
+      const paused = new Promise<void>((resolve) => { release = resolve; });
+      let dispatch: () => void;
+      const dispatching = new Promise<void>((resolve) => { dispatch = resolve; });
+      const first = runPurchaseReminders(pool,{
+        ...worker,sender: async (...args) => {
+          dispatch();
+          await paused;
+          return worker.sender(...args);
+        },
+      },schedule);
+      await Promise.race([dispatching, first.then(() => { throw Error('first run never reached provider'); })]);
+      try {
+        assert.equal((await runPurchaseReminders(pool,worker,schedule)).blocked,1);
+        assert.equal((await admin.query("SELECT state FROM owner_portal.reminder_attempt")).rows[0].state,'sending');
+      } finally { release!(); }
+      assert.equal((await first).sent,1);
+      assert.equal(sent.length,1);
+      const one = sent[0];
+      assert.equal(one.openid,'open-alice');
+      assert.match(one.message.page,/reminderProject=home-test-1$/);
+      assert.equal(one.message.data.time10.value,'2026年12月28日');
+      assert.match(one.message.data.thing2.value,/等2项$/);
+      assert.equal(one.message.data.phrase12.value,'待采购');
+      assert.match(one.message.data.thing5.value,/共2项/);
+      assert.ok(['thing4','thing2','thing5'].every((name) => one.message.data[name as 'thing4'].value.length<=20));
+      assert.deepEqual((await admin.query(`SELECT purchase_id FROM owner_portal.reminder_item
+        WHERE attempt_id IS NOT NULL ORDER BY purchase_id`)).rows,[{purchase_id:'boundary'},{purchase_id:'inside'}]);
+      assert.equal((await ownerApi(scope,aliceToken)).body.quota,0);
+      assert.equal((await runPurchaseReminders(pool,worker,schedule)).sent,0);
+
+      // Browser acceptance renders the reminder state on the existing procurement form.
+      const screenshots = process.env.CHUNMO_V21_SCREENSHOTS;
+      if (screenshots) {
+        const { chromium, expect } = await import('@playwright/test');
+        const browser = await chromium.launch({ executablePath:'/usr/bin/chromium', args:['--no-sandbox'] });
+        try {
+          for (const width of [1440, 900]) {
+            const page = await browser.newPage({ viewport:{width,height:850}, reducedMotion: width===900?'reduce':'no-preference' });
+            await page.context().addCookies([{ name:'chunmo_session',value:adminToken,url:here+'/api' }]);
+            await page.addInitScript(() => sessionStorage.setItem('chunmo-space','cloud'));
+            await page.goto(here);
+            await page.getByRole('button',{ name:'采购管理',exact:true }).click();
+            await page.locator('[data-purchase-id="boundary"]').getByRole('button',{ name:'编辑采购' }).click();
+            const status = page.locator('.owner-purchase-reminder-status');
+            await expect(status).toContainText('已发送 1 人');
+            await expect(status).toContainText('未授权 1 人');
+            const box = (await status.boundingBox())!;
+            assert.ok(box.x >= 0 && box.x+box.width<=width);
+            await page.getByRole('dialog').filter({has:status}).screenshot({path:join(screenshots,`采购订阅提醒状态-${width}.png`)});
+            await page.close();
+          }
+        } finally { await browser.close(); }
+      }
+
+      await admin.query('UPDATE owner_portal.project_grant SET revoked_at=now() WHERE workspace_id=$1 AND member_id=$2 AND project_id=$3',[workspace,alice,household2.id]);
+      assert.equal((await ownerApi('/projects/'+household2.id+'/purchases',aliceToken)).status,404);
+      await admin.query("UPDATE purchase SET payload=jsonb_set(payload,'{status}','\"已下单\"') WHERE workspace_id=$1 AND id='outside'",[workspace]);
+      const later = purchase('late-added',household1.id,9);
+      await admin.query('INSERT INTO purchase VALUES($1,$2,$3,NULL,$4)',[workspace,later.id,later.projectId,later]);
+      await admin.query(`INSERT INTO owner_portal.purchase_collaboration(workspace_id,project_id,purchase_id,
+        responsibility,published,title,description,specification,quantity,reference) VALUES($1,$2,$3,'owner',true,'新采购','','','','')`,
+        [workspace,later.projectId,later.id]);
+      assert.equal((await consent(aliceToken,'alice-2')).body.quota,1);
+      assert.equal((await consent(bobToken,'bob-2')).body.quota,1);
+      assert.equal((await runPurchaseReminders(pool,worker,schedule)).sent,0);
+      const nextDay = new Date(schedule.getTime()+86400_000);
+      const failure = await runPurchaseReminders(pool,{
+        ...worker, sender: async (openid) => {
+          if (openid === 'open-alice') throw Error('temporary network failure');
+          return {state:'failed',reason:'wx_rejected'};
+        },
+      },nextDay);
+      assert.equal(failure.failed,1);
+      assert.equal(failure.unknown,1);
+      assert.equal((await admin.query("SELECT * FROM owner_portal.reminder_attempt WHERE project_id=$1",[household2.id])).rowCount,0);
+      assert.equal((await admin.query("SELECT * FROM owner_portal.reminder_item WHERE purchase_id='outside'")).rowCount,0);
+      await admin.query("UPDATE owner_portal.reminder_attempt SET state='sending',reason='' WHERE state='unknown'");
+      assert.equal((await runPurchaseReminders(pool,worker,nextDay,true)).sent,0);
+      assert.equal((await admin.query("SELECT reason FROM owner_portal.reminder_attempt WHERE state='unknown'")).rows[0].reason,'restart_unknown');
+      assert.equal(sent.length,1);
+      // Grant scopes include the binding epoch, so explicit same-WeChat rebind cannot revive leftover grants.
+      assert.equal((await consent(aliceToken,'alice-3')).body.quota,1);
+      await admin.query("UPDATE owner_portal.member SET bound_at=bound_at+interval '1 day' WHERE id=$1",[alice]);
+      assert.equal((await ownerApi(scope,aliceToken)).body.quota,0);
+    } finally {
+      config.APP_ORIGIN=saved;
+      delete process.env.CHUNMO_OWNER_REMINDER_MODE;
+      delete process.env.CHUNMO_OWNER_REMINDER_TEST_MEMBERS;
+      await new Promise<void>((resolve) => releaseServer.close(() => resolve()));
+    }
+  });
+
 });

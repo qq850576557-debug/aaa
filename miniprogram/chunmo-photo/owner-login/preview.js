@@ -20,7 +20,12 @@ const routes = {
   home: '/owner-login/pages/home/index',
   purchases: '/owner-login/pages/purchases/index',
   purchase: '/owner-login/pages/purchase/index',
+  reminders: '/owner-login/pages/home/reminders/index',
 };
+
+const reminderProjectId = (value) =>
+  typeof value === 'string' && value.length <= 100 && /^[^\x00-\x1f\x7f]+$/.test(value) ? value : '';
+const reminderQuery = (project) => '?reminderProject=' + encodeURIComponent(project);
 
 function go(page, query = '') {
   wx.navigateTo({ url: routes[page] + query });
@@ -53,4 +58,4 @@ function showPolicy(event) {
   });
 }
 
-module.exports = { startPreview, routes, go, back, showPolicy };
+module.exports = { startPreview, routes, go, back, showPolicy, reminderProjectId, reminderQuery };

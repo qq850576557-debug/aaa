@@ -1,3 +1,4 @@
+import { memberReminderEnabled, ownerReminderRoutes } from './owner-reminders';
 import { ownerDesignMiniRoutes } from './owner-design';
 import express, { type Express, type Request } from 'express';
 import pg from 'pg';
@@ -142,6 +143,7 @@ export async function boundMiniOwner(options: OwnerPortalOptions, openId: string
       owner: { id: row.id, name: row.label },
       projects,
       purchasesEnabled: ownerPurchasesEnabled(),
+      ...(memberReminderEnabled(wechat, String(row.id)) ? { remindersEnabled: true } : {}),
     };
   });
 }
@@ -176,6 +178,7 @@ export function miniOwnerRoutes(app: Express, options?: OwnerPortalOptions) {
   if (ownerPurchasesEnabled()) ownerPurchaseRoutes(router, db, current);
   ownerDesignMiniRoutes(router, db, current);
   router.use(express.json({ limit: '8kb' }));
+  if (ownerPurchasesEnabled()) ownerReminderRoutes(router, db, current, key, wechat, digest);
   const projects = (id: string) =>
     db.query(
       'SELECT id,title,phase FROM owner_portal.available_project WHERE member_id=$1 ORDER BY title,id',
@@ -259,6 +262,7 @@ export function miniOwnerRoutes(app: Express, options?: OwnerPortalOptions) {
     res.json({
       token: accessToken,
       owner: person,
+      ...(memberReminderEnabled(wechat, String(person.id)) ? { remindersEnabled: true } : {}),
       projects: (await projects(person.id)).rows,
       ...(ownerPurchasesEnabled() ? { purchasesEnabled: true } : {}),
     });
@@ -275,6 +279,7 @@ export function miniOwnerRoutes(app: Express, options?: OwnerPortalOptions) {
     res.json({
       owner: { id: member.id, name: member.label },
       projects: list,
+      ...(memberReminderEnabled(wechat, member.id) ? { remindersEnabled: true } : {}),
       ...(ownerPurchasesEnabled() ? { purchasesEnabled: true } : {}),
     });
   });
