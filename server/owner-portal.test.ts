@@ -340,12 +340,22 @@ test('real PostgreSQL roles, employee CSRF, invitation, two households, revocati
   await admin.query(`BEGIN;
     INSERT INTO cloud_workspace VALUES ('w','模拟工作室','founder'),('other','外部','external');
     INSERT INTO account(id,workspace_id,login,password_hash,role) VALUES
-      ('founder','w','founder','test','owner'),('employee','w','employee','test','employee'),('external','other','external','test','owner');
+      ('founder','w','founder','test','owner'),('employee','w','employee','test','employee'),('external','other','external','test','owner'),
+      ('legacy-purchaser','w','legacy-purchaser','test','employee');
     INSERT INTO project VALUES
       ('w','p1','{"name":"一号住宅","status":"施工中","notes":"PRIVATE-NOTE"}'),
       ('w','p2','{"name":"二号住宅","status":"筹备中","address":"PRIVATE-ADDRESS"}'),
       ('other','secret','{"name":"外部住宅"}');
+    INSERT INTO project_permission VALUES('w','p1','legacy-purchaser',true);
     COMMIT;`);
+  const staffPermissionMigration = await readFile('server/proposed/025_employee_purchase_permission.sql', 'utf8');
+  for (const script of ['deploy/owner-release/prepare-025.py', 'deploy/owner-test/upgrade-purchases.sh'])
+    assert.ok((await readFile(script, 'utf8')).includes(hash(staffPermissionMigration)));
+  await admin.query(staffPermissionMigration);
+  assert.deepEqual((await admin.query("SELECT id,purchase_collaboration FROM account WHERE id IN ('employee','legacy-purchaser') ORDER BY id")).rows, [
+    { id: 'employee', purchase_collaboration: null }, { id: 'legacy-purchaser', purchase_collaboration: true },
+  ]);
+  await assert.rejects(() => runtime.query('SELECT purchase_collaboration FROM public.account'), (error: { code?: string }) => error.code === '42501');
   await admin.query("INSERT INTO workspace_state VALUES('w',0,$1,$2)", [
     JSON.stringify(emptyData()), JSON.stringify(emptyHistory()),
   ]);
@@ -1106,12 +1116,12 @@ test('real PostgreSQL roles, employee CSRF, invitation, two households, revocati
           200,
         );
       }
-      await admin.query("INSERT INTO project_permission VALUES('w','p1','employee',true)");
+      assert.equal((await request('/accounts/employee/purchase-permission','PUT',{ granted:true },founder)).status,200);
       assert.equal((await request(desktop, 'GET', undefined, employee)).status, 200);
       assert.equal((await request(staffApi(), 'GET', undefined, employee)).status, 403);
       assert.equal(
         (await request('/owner-purchases/p2/existing', 'GET', undefined, employee)).status,
-        403,
+        404,
       );
       let record = (await feed()).body.items[0];
       assert.equal(record.title, original.name);
@@ -1246,8 +1256,7 @@ test('real PostgreSQL roles, employee CSRF, invitation, two households, revocati
         (await respond({ ...confirm, requestId: randomUUID(), version: record.version })).status,
         409,
       );
-      assert.equal((await write('reopen', { reason: '计划变更' }, employee)).status, 403);
-      const reopened = await write('reopen', { reason: '计划变更' });
+      const reopened = await write('reopen', { reason: '计划变更' }, employee);
       assert.equal(reopened.status, 200, JSON.stringify(reopened.body));
       await sharedStatus('已下单', 'bought');
       record = (await feed()).body.items[0];
@@ -1579,7 +1588,7 @@ test('real PostgreSQL roles, employee CSRF, invitation, two households, revocati
           const browser = await chromium.launch({ executablePath: '/usr/bin/chromium', args: ['--no-sandbox'] });
           try {
             const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
-            await page.context().addCookies([{ name: 'chunmo_session', value: founder, url: base + '/api' }]);
+            await page.context().addCookies([{ name: 'chunmo_session', value: employee, url: base + '/api' }]);
             await page.addInitScript(() => sessionStorage.setItem('chunmo-space', 'cloud'));
             await page.goto(base + '/?view=overview');
             const change = (name: string) => page.getByRole('button', { name: '更改采购状态：' + name });
@@ -1651,9 +1660,14 @@ test('real PostgreSQL roles, employee CSRF, invitation, two households, revocati
             );
             assert.ok(completion.rows[0].completed_name);
             assert.equal(completion.rows[0].completed_name, completion.rows[0].actor_name);
-            assert.equal((await ownerAction('reminder-today', 'reopen')).status, 200);
+            await card.selectOption('待采购');
+            const reopenDialog = page.getByRole('dialog', { name: '撤销到货' });
+            await reopenDialog.getByLabel('对外说明').fill('员工复核到货状态');
+            await reopenDialog.getByRole('button', { name: '确认', exact: true }).click();
             await expect(card).toHaveValue('已下单');
-            assert.equal((await ownerAction('reminder-today', 'withdraw')).status, 200);
+            await card.selectOption('待采购');
+            await page.getByRole('dialog', { name: '标为待采购' })
+              .getByRole('button', { name: '确认', exact: true }).click();
             await expect(card).toHaveValue('待采购');
             await page.reload();
             await expect(card).toHaveValue('待采购');
@@ -1810,12 +1824,9 @@ test('real PostgreSQL roles, employee CSRF, invitation, two households, revocati
       await expectMiniStatus('已下单', 'bought');
       assert.equal((await saveMiniStatus('已到货', founder, true)).status, 200);
       await expectMiniStatus('已到货', 'complete');
-      assert.equal((await saveMiniStatus('待采购', staffResult.cookie)).status, 403);
-      assert.equal((await saveMiniStatus('待采购', staffResult.cookie, true)).status, 403);
-      assert.equal((await saveMiniStatus('待采购', employee, true)).status, 403);
-      assert.equal((await saveMiniStatus('待采购', founder, true)).status, 200);
+      assert.equal((await saveMiniStatus('待采购', staffResult.cookie)).status, 200);
       await expectMiniStatus('已下单', 'bought');
-      assert.equal((await saveMiniStatus('待采购')).status, 200);
+      assert.equal((await saveMiniStatus('待采购', staffResult.cookie, true)).status, 200);
       await expectMiniStatus('待采购', 'pending');
       assert.equal(
         (
@@ -1864,29 +1875,31 @@ test('real PostgreSQL roles, employee CSRF, invitation, two households, revocati
         ).status,
         409,
       );
-      const perm = '/accounts/unified-user/project-permissions';
+      const perm = '/accounts/unified-user/purchase-permission';
+      assert.equal((await request('/accounts/legacy-purchaser/purchase-permission','PUT',{ granted:false },founder)).status,200);
+      assert.equal((await admin.query("SELECT can_write FROM project_permission WHERE workspace_id='w' AND account_id='legacy-purchaser'")).rows[0].can_write,false);
       assert.equal(
-        (await request(perm, 'PUT', { project: 'p2', granted: true }, employee)).status,
+        (await request(perm, 'PUT', { granted: true }, employee)).status,
         403,
       );
       assert.equal(
         (await request(perm, 'PUT', { project: 'secret', granted: true }, founder)).status,
-        404,
+        400,
       );
+      assert.equal((await request(perm, 'GET', undefined, founder)).body.granted, true);
       assert.equal(
-        (await request(perm, 'PUT', { project: 'p2', granted: true }, founder)).status,
+        (await request(perm, 'PUT', { granted: false }, founder)).status,
         200,
       );
+      assert.equal((await request(perm, 'GET', undefined, founder)).body.granted, false);
+      assert.equal((await request('/owner-purchases/p1/existing', 'GET', undefined, staffResult.cookie)).status,403);
+      assert.equal((await saveMiniStatus('已下单', staffResult.cookie)).status,403);
       assert.equal(
-        (await request(perm, 'GET', undefined, founder)).body.projects.find(
-          (p: { id: string }) => p.id === 'p2',
-        ).granted,
-        true,
-      );
-      assert.equal(
-        (await request(perm, 'PUT', { project: 'p2', granted: false }, founder)).status,
+        (await request(perm, 'PUT', { granted: true }, founder)).status,
         200,
       );
+      const globalProjects = (await request('/owner-purchases', 'GET', undefined, staffResult.cookie)).body.projects;
+      assert.ok(['p1','p2'].every((id) => globalProjects.some((project: {id:string}) => project.id === id)));
 
       assert.deepEqual(
         (await request('/auth/wechat-binding', 'GET', undefined, staffResult.cookie)).body,
@@ -1983,7 +1996,7 @@ test('real PostgreSQL roles, employee CSRF, invitation, two households, revocati
           const screenshot = async (name: string) =>
             shell.screenshot({ path: join(browserAssets, name) });
           await expect(rows).toHaveCount(10);
-          await expect(pagination).toContainText('共 17 条');
+          await expect(pagination).toContainText('共 18 条');
           await expect(pagination).toContainText('1 / 2');
           await expect(dir.getByRole('button', { name: '上一页' })).toBeDisabled();
           const startHead = await heading.boundingBox();
@@ -1999,7 +2012,7 @@ test('real PostgreSQL roles, employee CSRF, invitation, two households, revocati
           await unchanged();
           await screenshot('01-员工列表-滚动.png');
           await dir.getByRole('button', { name: '下一页' }).click();
-          await expect(rows).toHaveCount(7);
+          await expect(rows).toHaveCount(8);
           await expect(pagination).toContainText('2 / 2');
           await expect(dir.getByRole('button', { name: '下一页' })).toBeDisabled();
           await expect.poll(() => scroll.evaluate((node) => node.scrollTop)).toBe(0);
@@ -2029,6 +2042,27 @@ test('real PostgreSQL roles, employee CSRF, invitation, two households, revocati
             menuBounds.x >= 0 && menuBounds.x + menuBounds.width <= page.viewportSize()!.width,
           );
           await expect(menu.getByRole('button').last()).toHaveText('删除账号');
+          await menu.getByRole('button', { name: '采购协同权限' }).click();
+          const purchasePermission = page.getByRole('dialog', { name: '采购协同权限 · 秦实' });
+          await expect(purchasePermission.getByText('全部工地 · 已授权')).toBeVisible();
+          const globalAction = purchasePermission.getByRole('combobox', { name: '全局采购协同权限' });
+          await expect(purchasePermission.getByRole('combobox')).toHaveCount(1);
+          await expect(globalAction).toHaveValue('');
+          await expect(purchasePermission.getByText('秦实', { exact:true })).toBeVisible();
+          await expect(purchasePermission.getByRole('button', { name:'确认', exact:true })).toBeDisabled();
+          await expect(globalAction.locator('option')).toHaveText(['请选择操作','授予全局权限','撤销全局权限']);
+          for (const width of [1440, 810]) {
+            await page.setViewportSize({ width, height: 920 });
+            const box = (await purchasePermission.boundingBox())!;
+            assert.ok(box.x >= 0 && box.x + box.width <= width);
+            await purchasePermission.screenshot({ path: join(browserAssets, `员工全局采购权限-${width}.png`) });
+          }
+          await page.setViewportSize({ width: 1440, height: 920 });
+          await globalAction.focus();
+          await expect(globalAction).toBeFocused();
+          await purchasePermission.getByRole('button', { name: '取消', exact: true }).click();
+          await expect(purchasePermission).toHaveCount(0);
+          await dir.getByRole('button', { name: '秦实的操作' }).click();
           await menu.getByRole('button', { name: '删除账号' }).click();
           const retirementConfirm = page.getByRole('dialog', { name: '删除账号 · 秦实' });
           await expect(retirementConfirm).toBeVisible();
@@ -2827,6 +2861,144 @@ test('real PostgreSQL roles, employee CSRF, invitation, two households, revocati
       assert.notEqual(again.body.owner.id, id);
     },
   );
+  await t.test('ordinary design and engineering logins share global purchase permission across PC and WeChat', async () => {
+    const workspace = 'staff-purchase-policy';
+    const ids = ['policy-founder', 'policy-design', 'policy-engineer', 'policy-other'];
+    const password = 'Isolated-purchase-policy-2026!';
+    const project = { ...newProject(), id: 'policy-house', name: '权限联调住宅' };
+    const item = {
+      id: 'policy-item', projectId: project.id, name: '权限联调采购', taskId: '', leadDays: 0,
+      status: '待采购', due: shanghaiReminderTime(new Date()).day, owner: '', notes: '',
+    };
+    const data = { ...emptyData(), projects: [project], purchases: [item] };
+    const hashed = await passwordHash(password);
+    const setup = await admin.connect();
+    try {
+      await setup.query('BEGIN');
+      await setup.query('INSERT INTO cloud_workspace VALUES($1,$2,$3)', [workspace,'采购权限联调',ids[0]]);
+      for (const [index, id] of ids.entries())
+        await setup.query('INSERT INTO account(id,workspace_id,login,password_hash,role) VALUES($1,$2,$1,$3,$4)',
+          [id,workspace,hashed,index ? 'employee' : 'owner']);
+      for (const [index, name] of ['设计部','工程部','行政部'].entries()) {
+        await setup.query('INSERT INTO department(workspace_id,id,name) VALUES($1,$2,$3)', [workspace,String(index),name]);
+        await setup.query('INSERT INTO member_card(workspace_id,account_id,department_id) VALUES($1,$2,$3)', [workspace,ids[index+1],String(index)]);
+      }
+      await setup.query('INSERT INTO workspace_state VALUES($1,0,$2,$3)', [workspace,data,emptyHistory()]);
+      await setup.query('INSERT INTO project VALUES($1,$2,$3)', [workspace,project.id,project]);
+      await setup.query('INSERT INTO purchase VALUES($1,$2,$3,NULL,$4)', [workspace,item.id,project.id,item]);
+      await setup.query('COMMIT');
+    } catch (error) {
+      await setup.query('ROLLBACK');
+      throw error;
+    } finally { setup.release(); }
+    const signIn = async (login: string) => {
+      const response = await fetch(base + '/api/auth/login', {
+        method:'POST', headers:{ 'Content-Type':'application/json',Origin:base }, body:JSON.stringify({ login,password }),
+      });
+      assert.equal(response.status,200);
+      const cookie = /chunmo_session=([a-f0-9]{64})/.exec(response.headers.get('set-cookie') ?? '')![1];
+      const session = (await request('/auth/session','GET',undefined,cookie)).body;
+      assert.equal(session.user.owner,login===ids[0]);
+      return cookie;
+    };
+    const [director,designer] = await Promise.all(ids.slice(0,2).map(signIn));
+    const [engineer,other] = await Promise.all(ids.slice(2).map(signIn));
+    const itemPath = `/owner-purchases/${project.id}/${item.id}`;
+    const permissions = (id: string) => `/accounts/${id}/purchase-permission`;
+    const index = (cookie: string) => request('/owner-purchases','GET',undefined,cookie);
+    const latest = (cookie: string) => request('/workspace','GET',undefined,cookie);
+    assert.equal((await index(designer)).body.projects[0].id,project.id);
+    assert.equal((await index(engineer)).body.projects[0].id,project.id);
+    assert.deepEqual((await index(other)).body.projects,[]);
+    assert.equal((await request('/owner-purchases/secret/unknown','GET',undefined,engineer)).status,403);
+    assert.equal((await request('/owner-accounts','GET',undefined,engineer)).status,403);
+    assert.equal((await request('/materials/operators/'+ids[2],'PUT',{ allowed:true },engineer)).status,403);
+    assert.equal((await request(permissions(ids[3]),'PUT',{ granted:true },engineer)).status,403);
+    const postStatus = async (cookie: string, action: string, extras: object = {}) => {
+      const value = (await request(itemPath,'GET',undefined,director)).body.item;
+      return request(itemPath,'POST',{ action,version:value.version,requestId:randomUUID(),...extras },cookie);
+    };
+    const csrfHeaders = { 'Content-Type':'application/json', Referer:'https://servicewechat.com/wx1111111111111111/0/page-frame.html' };
+    const gateway = base + '/api/mini-photo-candidate/';
+    const proof = (await (await fetch(gateway+'bootstrap',{ method:'POST',headers:csrfHeaders,
+      body:JSON.stringify({ code:'staff-purchase-workbench' }) })).json()).proof;
+    function changeBody(snapshot: any, status: string) {
+      const before = snapshot.data.purchases.find((row: {id:string}) => row.id===item.id);
+      return { protocol:3,revision:snapshot.revision,requestId:randomUUID(),changes:[{
+        collection:'purchases',kind:'record',id:item.id,before,after:{ ...before,status },
+        proof:snapshot.resourceProofs[JSON.stringify(['purchases','record',item.id])],
+      }] };
+    }
+    const miniStatus = async (cookie: string, status: string) => {
+      const headers = { ...csrfHeaders,'X-Chunmo-Mini-Proof':proof,Cookie:'chunmo_session='+cookie,
+        'X-CSRF-Token':hash('csrf:'+cookie) };
+      const url = gateway + 'workbench/workspace';
+      const snapshot = await (await fetch(url,{ headers })).json();
+      return fetch(url,{ method:'PUT',headers,body:JSON.stringify(changeBody(snapshot,status)) });
+    };
+    const dbStatus = async (status: string) => assert.equal((await admin.query(
+      "SELECT payload->>'status' AS status FROM public.purchase WHERE workspace_id=$1 AND id=$2",[workspace,item.id],
+    )).rows[0].status,status);
+    assert.equal((await miniStatus(other,'已下单')).status,403); // Internal purchase, with an otherwise valid proof.
+    assert.equal((await postStatus(engineer,'order',{ feedback:{brand:'联调品牌',model:'01',note:''} })).status,200);
+    await dbStatus('已下单');
+    assert.equal((await miniStatus(engineer,'已到货')).status,200);
+    await dbStatus('已到货');
+    const evidence = process.env.CHUNMO_V21_SCREENSHOTS;
+    if (evidence) {
+      const { chromium, expect } = await import('@playwright/test');
+      const browser = await chromium.launch({ executablePath:'/usr/bin/chromium', args:['--no-sandbox'] });
+      try {
+        const page = await browser.newPage({ viewport:{ width:1280,height:820 } });
+        await page.context().addCookies([{ name:'chunmo_session',value:engineer,url:base+'/api' }]);
+        await page.addInitScript(() => sessionStorage.setItem('chunmo-space','cloud'));
+        await page.goto(base);
+        await page.getByRole('button',{ name:'采购管理', exact:true }).click();
+        await page.getByRole('button',{ name:'编辑采购权限联调采购' }).click();
+        const editor = page.getByRole('dialog',{ name:'编辑采购事项' });
+        const reopen = editor.getByRole('button',{ name:'重新开启采购' });
+        await expect(reopen).toBeEnabled();
+        await reopen.scrollIntoViewIfNeeded();
+        await editor.screenshot({ path:join(evidence,'工程部普通员工-内部采购操作.png') });
+      } finally { await browser.close(); }
+    }
+    assert.equal((await miniStatus(designer,'待采购')).status,200);
+    await dbStatus('已下单');
+    assert.equal((await postStatus(designer,'reset')).status,200);
+    await dbStatus('待采购');
+    const version = (await latest(director)).body;
+    const newSite = { ...newProject(),id:'policy-future-site',name:'新增采购工地' };
+    const futureItem = { ...item, id:'policy-future-purchase', projectId:newSite.id, name:'新增工地采购' };
+    assert.equal((await request('/workspace','PUT',{ revision:version.revision,
+      data:{ ...version.data,projects:[...version.data.projects,newSite],
+        purchases:[...version.data.purchases,futureItem] } },director)).status,200);
+    assert.deepEqual(new Set((await index(engineer)).body.projects.map(({id}:{id:string}) => id)),new Set([project.id,newSite.id]));
+    assert.deepEqual(new Set((await index(designer)).body.projects.map(({id}:{id:string}) => id)),new Set([project.id,newSite.id]));
+    const futurePath = `/owner-purchases/${newSite.id}/${futureItem.id}`;
+    const future = await request(futurePath,'GET',undefined,engineer);
+    assert.equal(future.status,200);
+    assert.equal((await request(futurePath,'POST',{ action:'order',version:future.body.item.version,
+      requestId:randomUUID(),feedback:{ brand:'新工地品牌',model:'02',note:'' } },engineer)).status,200);
+    const current = (await latest(engineer)).body;
+    assert.equal((await request('/workspace','PUT',{ revision:current.revision,data:{ ...current.data,
+      projects:current.data.projects.filter(({id}:{id:string})=>id!==newSite.id),
+      purchases:current.data.purchases.filter(({projectId}:{projectId:string})=>projectId!==newSite.id) } },engineer)).status,403);
+    assert.equal((await request(permissions(ids[2]),'PUT',{granted:false},director)).status,200);
+    assert.equal((await miniStatus(engineer,'已下单')).status,403);
+    assert.equal((await postStatus(engineer,'order',{feedback:{brand:'联调品牌',model:'01',note:''}})).status,403);
+    assert.equal((await request(permissions(ids[3]),'PUT',{granted:true},director)).status,200);
+    assert.equal((await index(other)).body.projects.length,2);
+    const suspend = (await request(`/accounts/${ids[1]}/lifecycle`,'GET',undefined,director)).body;
+    assert.equal((await request(`/accounts/${ids[1]}`,'PATCH',{active:false,stamp:suspend.stamp},director)).status,200);
+    assert.equal((await index(designer)).status,401);
+    assert.equal((await fetch(gateway+'workbench/workspace', { headers:{ ...csrfHeaders,
+      'X-Chunmo-Mini-Proof':proof,Cookie:'chunmo_session='+designer } })).status,401);
+    const retire = (await request(`/accounts/${ids[3]}/lifecycle`,'GET',undefined,director)).body;
+    assert.equal((await request(`/accounts/${ids[3]}`,'PATCH',{active:false,reason:'departure',stamp:retire.stamp},director)).status,200);
+    assert.equal((await index(other)).status,401);
+    assert.equal((await admin.query('SELECT purchase_collaboration FROM account WHERE id=$1',[ids[3]])).rows[0].purchase_collaboration,null);
+  });
+
   await t.test('subscription receipts, Shanghai scheduling and durable delivery are isolated by owner and residence', async () => {
     const workspace = 'subscription-test';
     const appId = 'wx1111111111111111';

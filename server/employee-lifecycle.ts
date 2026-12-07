@@ -30,8 +30,10 @@ async function scope(c: Db, actor: Actor, id: string, write: boolean) {
       active: boolean;
       deleted: boolean;
       departed: boolean;
+      purchase_grant: boolean;
     }>(
-      `SELECT a.active,to_jsonb(a)->>'deleted_at' IS NOT NULL AS deleted,${departedAccount} AS departed
+      `SELECT a.active,to_jsonb(a)->>'deleted_at' IS NOT NULL AS deleted,${departedAccount} AS departed,
+        to_jsonb(a)->>'purchase_collaboration'='true' AS purchase_grant
      FROM account a JOIN cloud_workspace w ON w.id=a.workspace_id
      WHERE a.workspace_id=$1 AND a.id=$2 AND a.role='employee' AND a.id<>w.owner_account_id
      ${write ? 'FOR UPDATE OF a' : ''}`,
@@ -98,7 +100,7 @@ async function scope(c: Db, actor: Actor, id: string, write: boolean) {
       .filter((rule, index) => clean.rules[index] !== rule)
       .map(({ id, text }) => ({ id, text })),
   };
-  return { state, studio, clean, preview };
+  return { state, studio, clean, preview, purchaseGrant: account.purchase_grant };
 }
 
 async function touchWorkspace(c: Db, workspaceId: string, revision: number) {
@@ -120,7 +122,7 @@ export async function changeEmployee(
 ) {
   if (!actor.owner) throw new ApiError(403, '仅最高负责人可管理员工状态');
   if (id === actor.id) throw new ApiError(409, '不能停用或删除负责人账号');
-  const { state, studio, clean, preview } = await scope(c, actor, id, true);
+  const { state, studio, clean, preview, purchaseGrant } = await scope(c, actor, id, true);
   if (preview.status === 'deleted') {
     if (action === 'delete') return;
     throw new ApiError(404, '员工账号已删除');
@@ -146,6 +148,8 @@ export async function changeEmployee(
 
   // A temporary suspension retains the verified binding for a later fresh sign-in.
   if (action === 'depart' || action === 'delete') {
+    if (purchaseGrant)
+      await c.query('UPDATE account SET purchase_collaboration=NULL WHERE workspace_id=$1 AND id=$2', [actor.workspaceId, id]);
     if (
       (await c.query("SELECT to_regclass('public.employee_wechat_binding') AS binding")).rows[0]
         .binding

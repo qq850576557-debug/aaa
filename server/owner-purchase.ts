@@ -9,6 +9,7 @@ import { transaction } from './db';
 import {
   ApiError,
   commit,
+  employeePurchasePermission,
   getState,
   hash,
   lockOwnerPurchases,
@@ -140,17 +141,16 @@ const staffInput = z.discriminatedUnion('action', [
     .strict(),
 ]);
 
-function staffScope(c: PoolClient, actor: Actor, project: string) {
+async function staffScope(c: PoolClient, actor: Actor, project: string, write = false) {
+  if (!(await employeePurchasePermission(c, actor.workspaceId, actor.id, write ? 'share' : undefined))?.granted)
+    throw new ApiError(403, '无采购协同权限');
   return c
-    .query<{ can_edit: boolean; service_enabled: boolean }>(
-      `SELECT ($4::boolean OR coalesce(permission.can_write,false)) AS can_edit,
-      coalesce(service.enabled,false) AS service_enabled
+    .query<{ service_enabled: boolean }>(
+      `SELECT coalesce(service.enabled,false) AS service_enabled
      FROM project p
-     LEFT JOIN project_permission permission ON permission.workspace_id=p.workspace_id
-       AND permission.project_id=p.id AND permission.account_id=$3
      LEFT JOIN owner_portal.project_service service ON service.workspace_id=p.workspace_id AND service.project_id=p.id
      WHERE p.workspace_id=$1 AND p.id=$2`,
-      [actor.workspaceId, project, actor.id, actor.owner],
+      [actor.workspaceId, project],
     )
     .then(({ rows }) => rows[0]);
 }
@@ -210,13 +210,13 @@ export function staffOwnerPurchaseRoutes(app: Express, wechat?: OwnerWechat) {
   app.get(prefix, async (req: AuthRequest, res) => {
     const actor = req.actor!;
     const result = await transaction(async (c) => {
+      if (!(await employeePurchasePermission(c, actor.workspaceId, actor.id))?.granted)
+        return { projects: [], items: [] };
       const { rows: projects } = await c.query<{ id: string; enabled: boolean }>(
         `SELECT p.id, coalesce(s.enabled,false) AS enabled FROM project p
          LEFT JOIN owner_portal.project_service s ON s.workspace_id=p.workspace_id AND s.project_id=p.id
-         WHERE p.workspace_id=$1 AND ($3::boolean OR EXISTS (
-           SELECT 1 FROM project_permission g WHERE g.workspace_id=p.workspace_id
-           AND g.project_id=p.id AND g.account_id=$2 AND g.can_write))`,
-        [actor.workspaceId, actor.id, actor.owner],
+         WHERE p.workspace_id=$1`,
+        [actor.workspaceId],
       );
       const { rows: items } = await c.query(
         `SELECT p.id,p.project_id AS "projectId",p.published,p.complete,p.bought,p.due
@@ -236,7 +236,7 @@ export function staffOwnerPurchaseRoutes(app: Express, wechat?: OwnerWechat) {
       purchase = id.parse(req.params.purchaseId);
     const { item, enabled, reminder } = await transaction(async (c) => {
       const scope = await staffScope(c, actor, project);
-      if (!scope?.can_edit) throw new ApiError(403, '无此项目采购协同权限');
+      if (!scope) throw new ApiError(403, '无法访问此工地');
       const item = await staffPurchase(c, actor.workspaceId, project, purchase);
       if (!item) throw new ApiError(404, '采购尚未保存或已移除');
       const reminder = await staffReminderStatus(c, wechat, actor.workspaceId, project, purchase,
@@ -252,7 +252,7 @@ export function staffOwnerPurchaseRoutes(app: Express, wechat?: OwnerWechat) {
     const digest = photoId.parse(req.params.photoId);
     const photo = await transaction(async (c) => {
       const scope = await staffScope(c, actor, project);
-      if (!scope?.can_edit) throw new ApiError(403, '无此项目采购协同权限');
+      if (!scope) throw new ApiError(403, '无法访问此工地');
       const { rows } = await c.query<{ jpeg: Buffer }>(
         `
         SELECT photo.jpeg FROM owner_portal.purchase_feedback_photo photo
@@ -277,8 +277,8 @@ export function staffOwnerPurchaseRoutes(app: Express, wechat?: OwnerWechat) {
     const result = await transaction(async (c) => {
       const state = await getState(c, workspace, 'UPDATE');
       await lockOwnerPurchases(c, workspace);
-      const scope = await staffScope(c, actor, project);
-      if (!scope?.can_edit) throw new ApiError(403, '无此项目采购协同权限');
+      const scope = await staffScope(c, actor, project, true);
+      if (!scope) throw new ApiError(403, '无法访问此工地');
       const request = JSON.stringify({ fingerprint: hash(JSON.stringify(input)) });
       const receipt = await c.query(
         `SELECT input=$6::jsonb AS same FROM owner_portal.purchase_event
@@ -399,15 +399,15 @@ export function staffOwnerPurchaseRoutes(app: Express, wechat?: OwnerWechat) {
         const existingFeedbackAction = input.action === 'purchase' || input.action === 'return';
         if (existingFeedbackAction && (!before.published || before.responsibility !== 'owner'))
           throw new ApiError(409, '采购当前未向业主发布');
-        if (input.action === 'order' && before.complete && (!actor.owner || !input.reason))
-          throw new ApiError(actor.owner ? 400 : 403, '重新开启采购须由负责人填写原因');
+        if (input.action === 'order' && before.complete && !input.reason)
+          throw new ApiError(400, '重新开启采购须填写原因');
         if (
           input.action !== 'order' &&
-          (input.action === 'reopen' ? !before.complete || !actor.owner : before.complete)
+          (input.action === 'reopen' ? !before.complete : before.complete)
         )
           throw new ApiError(
-            input.action === 'reopen' && !actor.owner ? 403 : 409,
-            input.action === 'reopen' ? '仅负责人可重新开启已到货采购' : '采购已到货',
+            409,
+            input.action === 'reopen' ? '采购尚未到货' : '采购已到货',
           );
         if (!previousPurchase || previousPurchase.projectId !== project)
           throw new ApiError(409, '采购已移除或所属项目已变更');

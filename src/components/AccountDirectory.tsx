@@ -266,7 +266,7 @@ export function AccountDirectory({
                                 <button
                                   onClick={() => setDialog({ staff: a, action: 'permissions' })}
                                 >
-                                  工地权限
+                                  采购协同权限
                                 </button>
                               )}
                               {staffBindings && (
@@ -557,8 +557,8 @@ function StaffEditor({
   const base = '/accounts/' + encodeURIComponent(staff.id);
   if (action === 'permissions')
     return (
-      <ProjectPermissions
-        url={base + '/project-permissions'}
+      <PurchasePermission
+        url={base + '/purchase-permission'}
         onClose={onClose}
         name={staff.displayName}
       />
@@ -633,7 +633,7 @@ function StaffEditor({
   );
 }
 
-function ProjectPermissions({
+function PurchasePermission({
   url,
   name,
   onClose,
@@ -642,40 +642,36 @@ function ProjectPermissions({
   name: string;
   onClose: () => void;
 }) {
-  const [projects, setProjects] = useState<(Project & { granted: boolean })[]>([]);
+  const [granted, setGranted] = useState<boolean>();
+  const [action, setAction] = useState('');
   const [error, setError] = useState('');
   useEffect(() => {
-    void cloudApi<{ projects: (Project & { granted: boolean })[] }>(url).then(
-      (result) => setProjects(result.projects),
+    void cloudApi<{ granted: boolean }>(url).then(
+      (result) => setGranted(result.granted),
       (e) => setError(e.message),
     );
   }, [url]);
   return (
     <DirectoryForm
-      title={'工地采购权限 · ' + name}
+      title={'采购协同权限 · ' + name}
       onClose={onClose}
+      submitDisabled={granted === undefined || !action}
       onSubmit={async (values) => {
-        await cloudApi(url, 'PUT', { project: values.project, granted: values.granted === 'yes' });
+        if (values.granted !== 'yes' && values.granted !== 'no') return;
+        await cloudApi(url, 'PUT', { granted: values.granted === 'yes' });
         onClose();
       }}
     >
+      <p>
+        <strong>{name}</strong>
+        {granted !== undefined && <span role="status"> · 全部工地 · {granted ? '已授权' : '未授权'}</span>}
+      </p>
       <label>
-        工地
-        <select name="project" required>
-          <option value="">请选择工地</option>
-          {projects.map((p) => (
-            <option key={p.id} value={p.id}>
-              {p.name}
-              {p.granted ? ' · 已授权' : ''}
-            </option>
-          ))}
-        </select>
-      </label>
-      <label>
-        采购协同权限
-        <select name="granted">
-          <option value="yes">授予</option>
-          <option value="no">撤销</option>
+        全局采购协同权限
+        <select name="granted" required value={action} disabled={granted === undefined} onChange={(event) => setAction(event.target.value)}>
+          <option value="" disabled>请选择操作</option>
+          <option value="yes">授予全局权限</option>
+          <option value="no">撤销全局权限</option>
         </select>
       </label>
       {error && (
@@ -799,12 +795,14 @@ function DirectoryForm({
   title,
   onClose,
   submitLabel = '确认',
+  submitDisabled = false,
   onSubmit,
   children,
 }: {
   title: string;
   onClose: () => void;
   submitLabel?: string;
+  submitDisabled?: boolean;
   onSubmit: (values: Record<string, string>) => Promise<void>;
   children: ReactNode;
 }) {
@@ -812,7 +810,7 @@ function DirectoryForm({
   const [error, setError] = useState('');
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (busy) return;
+    if (busy || submitDisabled) return;
     const values = Object.fromEntries(new FormData(event.currentTarget)) as Record<string, string>;
     setBusy(true);
     setError('');
@@ -839,7 +837,7 @@ function DirectoryForm({
           <button type="button" disabled={busy} onClick={onClose}>
             取消
           </button>
-          <button className="primary" disabled={busy}>
+          <button className="primary" disabled={busy || submitDisabled}>
             {submitLabel}
           </button>
         </footer>

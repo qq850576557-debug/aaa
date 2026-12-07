@@ -180,7 +180,7 @@ systemctl is-active --quiet chunmo-owner-test-pg.service
 systemctl is-active --quiet chunmo-owner-test-api.service
 [[ $(sql -Atc "SELECT current_database() || ':' || current_user || ':' || current_setting('port')") == chunmo_test:chunmo_ownerpg:5441 ]] ||
   fail '数据库身份未通过测试环境校验'
-[[ $(sql -Atc "SELECT count(*) FROM schema_migration WHERE name NOT IN ('019_employee_wechat.sql','019_employee_wechat_grants.sql','020_owner_design.sql','020_owner_design_grants.sql','021_account_retirement.sql','022_owner_purchase_status.sql','023_owner_purchase_transitions.sql','024_owner_purchase_reminders.sql')") == 15 ]] ||
+[[ $(sql -Atc "SELECT count(*) FROM schema_migration WHERE name NOT IN ('019_employee_wechat.sql','019_employee_wechat_grants.sql','020_owner_design.sql','020_owner_design_grants.sql','021_account_retirement.sql','022_owner_purchase_status.sql','023_owner_purchase_transitions.sql','024_owner_purchase_reminders.sql','025_employee_purchase_permission.sql')") == 15 ]] ||
   fail '隔离库基础迁移数量与预期不同'
 if [[ $reminder_mode ]]; then
   sql -At -v reminder_members="$reminder_members" -f - <<'SQL' | grep -Fxq t || fail '测试业主编号不存在或没有可访问的测试住宅'
@@ -497,6 +497,36 @@ SQL
       AND NOT has_table_privilege('owner_runtime','owner_portal.reminder_item','SELECT,INSERT,UPDATE,DELETE')
       AND has_column_privilege('chunmo_app','owner_portal.reminder_grant','recipient','UPDATE')") == t ]] ||
     fail '测试库 024 角色隔离校验失败'
+fi
+staff_purchase_sql="$job/server/proposed/025_employee_purchase_permission.sql"
+if [[ -f $staff_purchase_sql ]]; then
+  staff_purchase_sha=f8792d0f2e78d6ebe7223318f4549786a799818817b965a5221ff9aa3d1d78ce
+  [[ $(sha256sum "$staff_purchase_sql" | awk '{print $1}') == "$staff_purchase_sha" ]] ||
+    fail '测试库 025 文件校验失败'
+  {
+    printf "SET LOCAL lock_timeout='3s'; SELECT pg_advisory_xact_lock(62109684);\n"
+    cat <<'SQL'
+SELECT EXISTS (SELECT 1 FROM schema_migration WHERE name='025_employee_purchase_permission.sql') AS installed,
+       NOT EXISTS (SELECT 1 FROM schema_migration WHERE name='025_employee_purchase_permission.sql' AND checksum<>:'staff_purchase_sha') AS exact
+\gset
+\if :exact
+\if :installed
+\else
+SQL
+    cat "$staff_purchase_sql"
+    printf "INSERT INTO schema_migration(name,checksum) VALUES('025_employee_purchase_permission.sql', :'staff_purchase_sha');\n"
+    cat <<'SQL'
+\endif
+\else
+DO $$BEGIN RAISE EXCEPTION '025 校验值不一致'; END$$;
+\endif
+SQL
+  } | sql --single-transaction -v staff_purchase_sha="$staff_purchase_sha" -f -
+  [[ $(sql -Atc "SELECT has_column_privilege('chunmo_app','account','purchase_collaboration','SELECT')
+     AND has_column_privilege('chunmo_app','account','purchase_collaboration','UPDATE')
+     AND has_column_privilege('chunmo_app','project_permission','can_write','UPDATE')
+     AND NOT has_column_privilege('owner_runtime','account','purchase_collaboration','SELECT,UPDATE')") == t ]] ||
+    fail '测试库 025 员工及业主权限核验失败'
 fi
 cmp -s "$nginx" "$upgrade/nginx.before"
 cmp -s "$unit" "$upgrade/api.before"

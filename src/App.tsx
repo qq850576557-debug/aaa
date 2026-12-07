@@ -810,7 +810,7 @@ export default function App({ initialUser }: { initialUser?: CloudUser }) {
       ({ projects }) => {
         if (projects.some(({ id }) => id === purchase.projectId))
           setOwnerStatus({ purchase, status });
-        else notify('无此项目采购状态操作权限');
+        else notify('无采购协同权限');
       },
       (error) => {
         if (error instanceof CloudError && error.status === 404) saveWorkspace();
@@ -818,6 +818,8 @@ export default function App({ initialUser }: { initialUser?: CloudUser }) {
       },
     );
   }
+  const canReopenPurchase = (projectId: string) =>
+    !isCloud || !!cloudUser?.owner || ownerPurchases.projects.some(({ id }) => id === projectId);
   function purchaseCard(x: Purchase) {
     const collaboration = ownerPurchases.items.find(
       ({ id, projectId }) => id === x.id && projectId === x.projectId,
@@ -830,7 +832,7 @@ export default function App({ initialUser }: { initialUser?: CloudUser }) {
         now={now}
         onEdit={() => purchaseEditor(x)}
         onDelete={() => deleteEntity({ kind: 'purchase', value: x })}
-        canReopen={!isCloud || !!cloudUser?.owner}
+        canReopen={canReopenPurchase(x.projectId)}
         showProject={view === 'reminders' || view === 'purchases'}
         ownerBadge={
           collaboration?.published && collaboration.bought && !collaboration.complete
@@ -906,7 +908,7 @@ export default function App({ initialUser }: { initialUser?: CloudUser }) {
         }
         canToggle={
           item.status !== '已取消' &&
-          !(item.kind === 'purchase' && item.done && isCloud && !cloudUser?.owner)
+          !(item.kind === 'purchase' && item.done && !canReopenPurchase(item.projectId))
         }
         onOpen={() => {
           if (item.kind === 'purchase') {
@@ -1801,7 +1803,6 @@ export default function App({ initialUser }: { initialUser?: CloudUser }) {
               ownerPurchases.projects.length
                 ? {
                     projects: ownerPurchases.projects,
-                    founder: !!cloudUser?.owner,
                     published: false,
                     confirmed: false,
                     save: saveOwnerPurchase,
@@ -1889,7 +1890,6 @@ export default function App({ initialUser }: { initialUser?: CloudUser }) {
       {ownerStatus && (
         <OwnerPurchaseStatusDialog
           {...ownerStatus}
-          founder={!!cloudUser?.owner}
           onClose={() => setOwnerStatus(undefined)}
           onChanged={refreshOwnerPurchases}
         />
@@ -1950,7 +1950,6 @@ export default function App({ initialUser }: { initialUser?: CloudUser }) {
             isCloud && edit.kind === 'purchase' && ownerPurchases.projects.length
               ? {
                   projects: ownerPurchases.projects,
-                  founder: !!cloudUser?.owner,
                   confirmed: savedData.purchases.some(({ id }) => id === edit.value.id),
                   published: ownerPurchases.items.some(
                     ({ id, projectId, published }) =>

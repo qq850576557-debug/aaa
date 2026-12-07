@@ -68,7 +68,6 @@ export function Editor({
     projects: OwnerPurchaseProject[];
     published: boolean;
     confirmed: boolean;
-    founder: boolean;
     save: (
       purchase: Purchase,
       visible: boolean,
@@ -576,7 +575,6 @@ export function Editor({
           <OwnerPurchaseFeedback
             project={ownerProject.id}
             id={edit.value.id}
-            founder={ownerPurchase.founder}
             dirty={dirty || !!visibility}
             onChanged={ownerPurchase.refresh}
             onLoaded={setOwnerItem}

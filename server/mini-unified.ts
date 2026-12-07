@@ -10,7 +10,7 @@ import { pool, transaction } from './db';
 import { employeeRememberHash, type EmployeeWechat } from './mini-employee-session';
 import { boundMiniOwner, type OwnerPortalOptions } from './owner-portal';
 import { auditDevice } from './audit';
-import { ApiError, audit, departedAccount, hash } from './store';
+import { ApiError, audit, departedAccount, employeePurchasePermission, hash, ownerPurchasesEnabled } from './store';
 
 const code = z.string().regex(/^[a-zA-Z0-9_-]{1,256}$/);
 const role = z.enum(['employee', 'owner']);
@@ -218,53 +218,45 @@ export function staffWechatAccounts(
     );
     res.json({ accounts: rows.rows });
   });
-  const projectAccess = '/api/accounts/:id/project-permissions';
-  app.get(projectAccess, owner, async (req: AuthRequest, res) => {
+  const purchaseAccess = '/api/accounts/:id/purchase-permission';
+  app.get(purchaseAccess, owner, async (req: AuthRequest, res) => {
+    if (!ownerPurchasesEnabled()) throw new ApiError(404, '采购协同尚未开启');
     const id = String(req.params.id),
       workspace = req.actor!.workspaceId;
-    const rows = await pool.query(
-      `SELECT p.id,p.payload->>'name' AS name,COALESCE(g.can_write,false) AS granted
-       FROM account a JOIN project p ON p.workspace_id=a.workspace_id
-       LEFT JOIN project_permission g ON g.workspace_id=p.workspace_id AND g.project_id=p.id AND g.account_id=a.id
-       WHERE a.workspace_id=$1 AND a.id=$2 AND to_jsonb(a)->>'deleted_at' IS NULL ORDER BY p.payload->>'name',p.id`,
-      [workspace, id],
-    );
-    res.json({ projects: rows.rows });
+    const target = await employeePurchasePermission(pool, workspace, id);
+    if (!target || target.founder) throw new ApiError(404, '员工账号不存在');
+    res.json({ granted: target.granted });
   });
-  app.put(projectAccess, owner, async (req: AuthRequest, res) => {
-    const { project, granted } = z
-      .object({ project: z.string().min(1).max(100), granted: z.boolean() })
+  app.put(purchaseAccess, owner, async (req: AuthRequest, res) => {
+    if (!ownerPurchasesEnabled()) throw new ApiError(404, '采购协同尚未开启');
+    const { granted } = z
+      .object({ granted: z.boolean() })
       .strict()
       .parse(req.body);
     const id = String(req.params.id),
       workspace = req.actor!.workspaceId;
-    if (req.actor!.id === id) throw new ApiError(409, '负责人已有全部项目权限');
     await transaction(async (c) => {
-      const account = await c.query(
-        `SELECT id FROM account a WHERE workspace_id=$1 AND id=$2 AND to_jsonb(a)->>'deleted_at' IS NULL AND (NOT $3 OR a.active) FOR UPDATE`,
+      const target = await employeePurchasePermission(c, workspace, id, 'update');
+      if (!target) throw new ApiError(404, '员工账号不存在');
+      if (target.founder) throw new ApiError(409, '负责人已有全局采购协同权限');
+      if (granted && !target.active) throw new ApiError(409, '仅可向启用的员工授予采购协同权限');
+      await c.query(
+        'UPDATE account SET purchase_collaboration=$3 WHERE workspace_id=$1 AND id=$2',
         [workspace, id, granted],
       );
-      const target = await c.query(
-        'SELECT id FROM project WHERE workspace_id=$1 AND id=$2 FOR KEY SHARE',
-        [workspace, project],
-      );
-      if (!account.rowCount || !target.rowCount) throw new ApiError(404, '员工账号或项目不存在');
-      if (granted)
+      // A manual revocation must also survive switching back to the previous release.
+      if (!granted)
         await c.query(
-          `INSERT INTO project_permission(workspace_id,project_id,account_id,can_write) VALUES($1,$2,$3,true)
-         ON CONFLICT(workspace_id,project_id,account_id) DO UPDATE SET can_write=true`,
-          [workspace, project, id],
+          'UPDATE project_permission SET can_write=false WHERE workspace_id=$1 AND account_id=$2 AND can_write',
+          [workspace, id],
         );
-      else
-        await c.query(
-          'DELETE FROM project_permission WHERE workspace_id=$1 AND project_id=$2 AND account_id=$3',
-          [workspace, project, id],
-        );
-      await audit(c, req.actor!, 'account.project-permission.update', undefined, {
+      await audit(c, req.actor!, 'account.purchase-permission.update', undefined, {
         entityType: 'account',
         entityId: id,
         operation: 'update',
-        after: { project, granted },
+        before: { granted: target.granted },
+        after: { granted },
+        changedFields: ['purchaseCollaboration'],
       });
     });
     res.json({ ok: true });

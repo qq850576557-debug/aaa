@@ -8,12 +8,14 @@ export async function trackPurchases(
   before: Data,
   after: Data,
   imported = false,
+  canReopen = false,
 ) {
   for (const id of new Set([...before.purchases, ...after.purchases].map((p) => p.id))) {
     const old = before.purchases.find((p) => p.id === id),
       next = after.purchases.find((p) => p.id === id);
     if (JSON.stringify(old) === JSON.stringify(next)) continue;
-    if (old && next && purchaseComplete(old) && !purchaseComplete(next) && !a.owner)
+    const reopening = old && next && purchaseComplete(old) && !purchaseComplete(next);
+    if (reopening && !a.owner && !canReopen)
       throw new ApiError(403, '仅负责人可恢复已完成采购');
     const prior = (
       await c.query('SELECT * FROM purchase_record WHERE workspace_id=$1 AND id=$2', [
@@ -21,7 +23,7 @@ export async function trackPurchases(
         id,
       ])
     ).rows[0];
-    if (next && !a.owner && prior && purchaseComplete(prior.payload) && !purchaseComplete(next))
+    if (next && !a.owner && !(reopening && canReopen) && prior && purchaseComplete(prior.payload) && !purchaseComplete(next))
       throw new ApiError(403, '仅负责人可恢复历史完成采购');
     const operation = imported
       ? '历史导入/恢复'

@@ -69,13 +69,11 @@ const feedbackFrom = ({ brand, model, note, link }: OwnerFeedback): OwnerFeedbac
 export function OwnerPurchaseStatusDialog({
   purchase,
   status,
-  founder,
   onClose,
   onChanged,
 }: {
   purchase: Purchase;
   status: PurchaseStatus;
-  founder: boolean;
   onClose: () => void;
   onChanged: () => void;
 }) {
@@ -92,7 +90,6 @@ export function OwnerPurchaseStatusDialog({
         <OwnerPurchaseFeedback
           project={purchase.projectId}
           id={purchase.id}
-          founder={founder}
           onChanged={onChanged}
           statusChange={{ status, current: purchase.status, close: onClose, onBusy: setBusy }}
         />
@@ -104,7 +101,6 @@ export function OwnerPurchaseFeedback({
   project,
   id,
   dirty = false,
-  founder,
   onChanged,
   onLoaded,
   saving = false,
@@ -113,7 +109,6 @@ export function OwnerPurchaseFeedback({
   project: string;
   id: string;
   dirty?: boolean;
-  founder: boolean;
   onChanged: () => void;
   onLoaded?: (item: OwnerPurchaseItem) => void;
   saving?: boolean;
@@ -246,7 +241,7 @@ export function OwnerPurchaseFeedback({
       );
   };
   const hasFeedback = item && (item.bought || item.feedbackAt || item.returnReason);
-  if (!statusChange && !item?.published && !hasFeedback && !message) return null;
+  if (!statusChange && !item?.published && !item?.complete && !hasFeedback && !message) return null;
   const needsOrder =
     action === 'finish' &&
     statusChange &&
@@ -316,16 +311,16 @@ export function OwnerPurchaseFeedback({
               }
             </small>
           )}
-          {item.published && !statusChange && (
+          {!statusChange && (item.published || item.bought || item.complete) && (
             <div className="owner-purchase-actions">
-              {!item.complete && (
-                <button type="button" disabled={disabled} onClick={() => selectAction('purchase')}>
+              {!item.complete && (item.published || item.bought) && (
+                <button type="button" disabled={disabled} onClick={() => selectAction(item.published ? 'purchase' : 'order')}>
                   {item.bought ? '修改购买反馈' : '代为确认购买'}
                 </button>
               )}
               {!item.complete && item.bought && (
                 <>
-                  <button type="button" disabled={disabled} onClick={() => selectAction('return')}>
+                  <button type="button" disabled={disabled} onClick={() => selectAction(item.published ? 'return' : 'reset')}>
                     退回待采购
                   </button>
                   <button
@@ -338,7 +333,7 @@ export function OwnerPurchaseFeedback({
                   </button>
                 </>
               )}
-              {item.complete && founder && (
+              {item.complete && (
                 <button type="button" disabled={disabled} onClick={() => selectAction('reopen')}>
                   重新开启采购
                 </button>

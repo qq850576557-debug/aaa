@@ -278,6 +278,27 @@ export async function lockOwnerPurchases(c: Db, workspace: string) {
   await c.query('SELECT pg_advisory_xact_lock(hashtextextended($1,16))', [workspace]);
 }
 
+export async function employeePurchasePermission(
+  c: Db,
+  workspace: string,
+  account: string,
+  lock?: 'share' | 'update',
+) {
+  const { rows } = await c.query<{ active: boolean; founder: boolean; granted: boolean }>(
+    `SELECT a.active,(a.id=w.owner_account_id) AS founder,
+       a.active AND (a.id=w.owner_account_id OR (a.role='employee' AND COALESCE(
+         a.purchase_collaboration,d.name_key IN ('设计部','工程部'),false))) AS granted
+     FROM account a JOIN cloud_workspace w ON w.id=a.workspace_id
+     LEFT JOIN member_card m ON m.workspace_id=a.workspace_id AND m.account_id=a.id
+     LEFT JOIN department d ON d.workspace_id=m.workspace_id AND d.id=m.department_id
+     WHERE a.workspace_id=$1 AND a.id=$2 AND a.deleted_at IS NULL
+       AND (a.id=w.owner_account_id OR a.role='employee')
+     ${lock ? `FOR ${lock.toUpperCase()} OF a` : ''}`,
+    [workspace, account],
+  );
+  return rows[0];
+}
+
 export async function purchaseTransition(
   c: Db,
   action: string,
@@ -308,27 +329,20 @@ async function syncCollaborativeStatus(
 ) {
   const {
     rows: [collaboration],
-  } = await c.query<{ published: boolean; bought: boolean; can_write: boolean }>(
-    `SELECT p.published,p.bought,coalesce(g.can_write,false) AS can_write
-     FROM owner_portal.purchase_collaboration p
-     LEFT JOIN project_permission g ON g.workspace_id=p.workspace_id AND g.project_id=p.project_id
-       AND g.account_id=$4
+  } = await c.query<{ published: boolean; bought: boolean }>(
+    `SELECT p.published,p.bought FROM owner_portal.purchase_collaboration p
      WHERE p.workspace_id=$1 AND p.project_id=$2 AND p.purchase_id=$3`,
-    [actor.workspaceId, old.projectId, old.id, actor.id],
+    [actor.workspaceId, old.projectId, old.id],
   );
   const wasComplete = purchaseComplete(old);
   const completes = purchaseComplete(next);
   const wasOrdered = old.status === '已下单' || collaboration?.bought === true;
   if (collaboration?.published) {
-    if (!actor.owner && !collaboration.can_write)
-      throw new ApiError(403, '无此项目采购协同权限');
     if (wasComplete !== completes && !purchaseDelta)
       throw new ApiError(
         409,
         '已设为业主可见的采购，请通过采购编辑窗口内的购买反馈操作确认完成或重新开启',
       );
-    if (wasComplete && !completes && !actor.owner)
-      throw new ApiError(403, '仅负责人可重新开启已到货采购');
     if (purchaseDelta && next.projectId !== old.projectId)
       throw new ApiError(409, '请分别保存采购状态和所属项目变更');
   }
@@ -520,6 +534,7 @@ export async function commit(
         : p;
     }),
   };
+  let canChangePurchaseStatus: boolean | undefined;
   if (ownerPurchasesEnabled()) {
     await lockOwnerPurchases(c, a.workspaceId);
     const previousPurchases = new Map(
@@ -527,8 +542,13 @@ export async function commit(
     );
     for (const next of d.purchases) {
       const old = previousPurchases.get(next.id);
-      if (old && old.status !== next.status && old.id !== opts?.ownerPurchaseAction)
-        await syncCollaborativeStatus(c, a, old, next, opts?.purchaseDelta === true);
+      if ((old?.status ?? '待采购') !== next.status) {
+        canChangePurchaseStatus ??=
+          (await employeePurchasePermission(c, a.workspaceId, a.id, 'share'))?.granted ?? false;
+        if (!canChangePurchaseStatus) throw new ApiError(403, '无采购协同权限');
+        if (old && next.id !== opts?.ownerPurchaseAction)
+          await syncCollaborativeStatus(c, a, old, next, opts?.purchaseDelta === true);
+      }
     }
   }
   const result = recordChanges(
@@ -554,7 +574,7 @@ export async function commit(
       'INSERT INTO workspace_history_revision VALUES($1,$2,$3) ON CONFLICT DO NOTHING',
       [a.workspaceId, r.id, revision],
     );
-  await trackPurchases(c, a, prior.data, result.data, !!(opts?.importing || opts?.restoreId));
+  await trackPurchases(c, a, prior.data, result.data, !!(opts?.importing || opts?.restoreId), canChangePurchaseStatus === true);
   if (!opts?.importing && !opts?.restoreId)
     for (const [index, p] of result.data.purchases.entries()) {
       const old = prior.data.purchases.find((x) => x.id === p.id);
